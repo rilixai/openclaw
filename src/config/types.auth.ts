@@ -50,5 +50,12 @@ export type AuthConfig = {
      * errors before escalating to cross-provider model fallback. Default: 1.
      */
     rateLimitedProfileRotations?: number;
+    /**
+     * Fixed delay before retrying a rate-limited provider/profile rotation.
+     * Default: 0. Use this when only one auth profile is configured and
+     * rotations would otherwise retry immediately against the same upstream
+     * quota.
+     */
+    rateLimitedBackoffMs?: number;
   };
 };

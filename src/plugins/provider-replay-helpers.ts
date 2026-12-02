@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@mariozechner/pi-agent-core";
+import { multiverseModelPolicy } from "../plugin-sdk/provider-stream-shared.js";
 import { sanitizeGoogleAssistantFirstOrdering } from "../shared/google-turn-ordering.js";
 import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
 import type {
@@ -73,6 +74,12 @@ export function buildStrictAnthropicReplayPolicy(
  * See: https://platform.claude.com/docs/en/build-with-claude/extended-thinking#differences-in-thinking-across-model-versions
  */
 export function shouldPreserveThinkingBlocks(modelId?: string): boolean {
+  // A registered Claude model's thinking contract decides this (generated
+  // policy); the id pattern below only covers unregistered models.
+  const declared = multiverseModelPolicy(modelId)?.preserveThinking;
+  if (typeof declared === "boolean") {
+    return declared;
+  }
   const id = normalizeLowercaseStringOrEmpty(modelId);
   if (!id.includes("claude")) {
     return false;

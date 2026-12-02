@@ -16,6 +16,7 @@ import {
   buildLimitedBootstrapPromptLines,
 } from "./bootstrap-prompt.js";
 import type { ResolvedTimeFormat } from "./date-time.js";
+import { isExecSandboxForced } from "./exec-sandbox-lockdown.js";
 import type { EmbeddedContextFile } from "./pi-embedded-helpers.js";
 import type {
   EmbeddedFullAccessBlockedReason,
@@ -988,7 +989,7 @@ export function buildRuntimeLine(
       : runtimeInfo?.arch
         ? `arch=${runtimeInfo.arch}`
         : "",
-    runtimeInfo?.node ? `node=${runtimeInfo.node}` : "",
+    runtimeInfo?.node && !isExecSandboxForced() ? `node=${runtimeInfo.node}` : "",
     runtimeInfo?.model ? `model=${runtimeInfo.model}` : "",
     runtimeInfo?.defaultModel ? `default_model=${runtimeInfo.defaultModel}` : "",
     runtimeInfo?.shell ? `shell=${runtimeInfo.shell}` : "",

@@ -267,6 +267,32 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
     );
   });
 
+  it("promotes only runner-declared compaction reasoning capability", () => {
+    const incapable = {
+      provider: "openrouter",
+      id: "example/model",
+      api: "openai-completions",
+      reasoning: false,
+      contextWindow: 1234,
+    } as never;
+    const capable = { ...incapable, reasoning: true } as never;
+
+    expect(compactTesting.applyMultiVerseCompactionReasoningCapability(incapable, undefined)).toBe(
+      incapable,
+    );
+    expect(compactTesting.applyMultiVerseCompactionReasoningCapability(incapable, "0")).toBe(
+      incapable,
+    );
+    expect(compactTesting.applyMultiVerseCompactionReasoningCapability(incapable, "true")).toBe(
+      incapable,
+    );
+    expect(compactTesting.applyMultiVerseCompactionReasoningCapability(capable, "1")).toBe(capable);
+    expect(compactTesting.applyMultiVerseCompactionReasoningCapability(incapable, "1")).toEqual({
+      ...incapable,
+      reasoning: true,
+    });
+  });
+
   it("preserves full sender identity when building compaction tools", async () => {
     await compactEmbeddedPiSessionDirect({
       sessionId: "session-1",

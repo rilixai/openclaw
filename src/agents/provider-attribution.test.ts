@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { resolveOpenAIStrictToolSetting } from "./openai-strict-tool-setting.js";
 import {
   listProviderAttributionPolicies,
   resolveProviderAttributionHeaders,
@@ -12,6 +13,17 @@ import {
 } from "./provider-attribution.js";
 
 describe("provider attribution", () => {
+  it("opts regional OpenAI Responses routes out of schema normalization", () => {
+    expect(
+      resolveOpenAIStrictToolSetting({
+        provider: "openai",
+        api: "openai-responses",
+        baseUrl: "https://us.api.openai.com/v1",
+        id: "gpt-5.4",
+      }),
+    ).toBe(false);
+  });
+
   it("resolves the canonical OpenClaw product and runtime version", () => {
     const identity = resolveProviderAttributionIdentity({
       OPENCLAW_VERSION: "2026.3.99",

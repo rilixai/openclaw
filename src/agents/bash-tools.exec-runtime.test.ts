@@ -360,14 +360,16 @@ describe("emitExecSystemEvent", () => {
 });
 
 describe("formatExecFailureReason", () => {
-  it("formats timeout guidance with the configured timeout", () => {
+  it("preserves ordinary timeout guidance", () => {
     expect(
       formatExecFailureReason({
         failureKind: "overall-timeout",
         exitSignal: "SIGKILL",
         timeoutSec: 45,
       }),
-    ).toContain("45 seconds");
+    ).toBe(
+      "Command timed out after 45 seconds. If this command is expected to take longer, re-run with a higher timeout (e.g., exec timeout=300). If it should keep running, start it with exec background=true or yieldMs so OpenClaw can register a pollable process session. Do not rely on shell backgrounding with a trailing &.",
+    );
   });
 
   it("points long-running work to registered exec backgrounding", () => {
@@ -380,6 +382,41 @@ describe("formatExecFailureReason", () => {
     expect(reason).toContain("background=true");
     expect(reason).toContain("yieldMs");
     expect(reason).toContain("Do not rely on shell backgrounding");
+  });
+
+  it("discloses a hard timeout cap without suggesting unavailable escapes", () => {
+    const reason = formatExecFailureReason({
+      failureKind: "overall-timeout",
+      exitSignal: "SIGKILL",
+      timeoutSec: 120,
+      timeoutGuidance: {
+        maximumTimeoutSec: 120,
+        backgroundAvailable: false,
+      },
+    });
+
+    expect(reason).toContain("hard 120-second per-command timeout");
+    expect(reason).toContain("Split longer work into smaller bounded commands");
+    expect(reason).not.toContain("timeout=300");
+    expect(reason).not.toContain("background=true");
+    expect(reason).not.toContain("yieldMs");
+  });
+
+  it("suggests only the available timeout range below a hard cap", () => {
+    const reason = formatExecFailureReason({
+      failureKind: "overall-timeout",
+      exitSignal: "SIGKILL",
+      timeoutSec: 30,
+      timeoutGuidance: {
+        maximumTimeoutSec: 120,
+        backgroundAvailable: false,
+      },
+    });
+
+    expect(reason).toContain("timeout no higher than 120 seconds");
+    expect(reason).not.toContain("timeout=300");
+    expect(reason).not.toContain("background=true");
+    expect(reason).not.toContain("yieldMs");
   });
 
   it("formats shell failures without timeout-specific guidance", () => {
@@ -441,6 +478,38 @@ describe("buildExecExitOutcome", () => {
       timedOut: true,
       reason: expect.stringContaining("30 seconds"),
     });
+  });
+
+  it("propagates constrained timeout guidance into failed outcomes", () => {
+    const outcome = buildExecExitOutcome({
+      exit: {
+        reason: "overall-timeout",
+        exitCode: null,
+        exitSignal: "SIGKILL",
+        durationMs: 123,
+        stdout: "",
+        stderr: "",
+        timedOut: true,
+        noOutputTimedOut: false,
+      },
+      aggregated: "",
+      durationMs: 123,
+      timeoutSec: 120,
+      timeoutGuidance: {
+        maximumTimeoutSec: 120,
+        backgroundAvailable: false,
+      },
+    });
+
+    expect(outcome).toMatchObject({
+      status: "failed",
+      failureKind: "overall-timeout",
+      reason: expect.stringContaining("hard 120-second per-command timeout"),
+    });
+    if (outcome.status !== "failed") {
+      throw new Error(`Expected timeout to fail, got ${outcome.status}`);
+    }
+    expect(outcome.reason).not.toContain("timeout=300");
   });
 
   it("keeps timed out shell-backgrounded commands on the failed path", () => {

@@ -9,6 +9,7 @@ import {
 } from "../infra/exec-approvals.js";
 import { resolveAgentConfig, resolveSessionAgentId } from "./agent-scope.js";
 import { isRequestedExecTargetAllowed, resolveExecTarget } from "./bash-tools.exec-runtime.js";
+import { isExecSandboxForced } from "./exec-sandbox-lockdown.js";
 import { resolveSandboxRuntimeStatus } from "./sandbox/runtime-status.js";
 
 type ResolvedExecConfig = {
@@ -40,11 +41,12 @@ function resolveExecConfigState(params: {
   const agentExec = resolvedAgentId
     ? resolveAgentConfig(cfg, resolvedAgentId)?.tools?.exec
     : undefined;
-  const host =
-    (params.sessionEntry?.execHost as ExecTarget | undefined) ??
-    (agentExec?.host as ExecTarget | undefined) ??
-    (globalExec?.host as ExecTarget | undefined) ??
-    "auto";
+  const host = isExecSandboxForced()
+    ? "sandbox"
+    : ((params.sessionEntry?.execHost as ExecTarget | undefined) ??
+      (agentExec?.host as ExecTarget | undefined) ??
+      (globalExec?.host as ExecTarget | undefined) ??
+      "auto");
   return {
     cfg,
     host,
@@ -76,6 +78,9 @@ export function canExecRequestNode(params: {
   sessionKey?: string;
   sandboxAvailable?: boolean;
 }): boolean {
+  if (isExecSandboxForced()) {
+    return false;
+  }
   const { cfg, host } = resolveExecConfigState(params);
   return isRequestedExecTargetAllowed({
     configuredTarget: host,
@@ -130,11 +135,15 @@ export function resolveExecDefaults(params: {
       globalExec?.ask ??
       approvalDefaults?.ask ??
       "off",
-    node: params.sessionEntry?.execNode ?? agentExec?.node ?? globalExec?.node,
-    canRequestNode: isRequestedExecTargetAllowed({
-      configuredTarget: host,
-      requestedTarget: "node",
-      sandboxAvailable,
-    }),
+    node: isExecSandboxForced()
+      ? undefined
+      : (params.sessionEntry?.execNode ?? agentExec?.node ?? globalExec?.node),
+    canRequestNode:
+      !isExecSandboxForced() &&
+      isRequestedExecTargetAllowed({
+        configuredTarget: host,
+        requestedTarget: "node",
+        sandboxAvailable,
+      }),
   };
 }

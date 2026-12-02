@@ -24,6 +24,12 @@ import {
 } from "openclaw/plugin-sdk/provider-model-shared";
 import { fetchClaudeUsage } from "openclaw/plugin-sdk/provider-usage";
 import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/text-runtime";
+import {
+  applyMultiverseModelLimits,
+  multiverseDeclaresThinkingEffort,
+  multiverseModelPolicy,
+  multiverseModelPolicyEntries,
+} from "openclaw/plugin-sdk/provider-stream-shared";
 import * as claudeCliAuth from "./cli-auth-seam.js";
 import { buildAnthropicCliBackend } from "./cli-backend.js";
 import { buildAnthropicCliMigrationResult } from "./cli-migration.js";
@@ -56,7 +62,17 @@ const ANTHROPIC_OPUS_TEMPLATE_MODEL_IDS = ["claude-opus-4-5", "claude-opus-4.5"]
 const ANTHROPIC_SONNET_46_MODEL_ID = "claude-sonnet-4-6";
 const ANTHROPIC_SONNET_46_DOT_MODEL_ID = "claude-sonnet-4.6";
 const ANTHROPIC_SONNET_TEMPLATE_MODEL_IDS = ["claude-sonnet-4-5", "claude-sonnet-4.5"] as const;
+// MultiVerse: families this pinned catalog predates are described by the
+// generated model policy (multiverse/models/harness_artifacts.py), so adding
+// one is a ModelRegistration rather than an edit here. Each entry supplies the
+// forward-compat template to clone and the contract to patch onto it; without
+// the contract the runtime falls back to the template's 200k window and
+// auto-compacts about five times too early.
+const MULTIVERSE_ANTHROPIC_FORWARD_COMPAT = multiverseModelPolicyEntries().filter(
+  ([, policy]) => policy.provider === "anthropic" && policy.gatewayTemplate,
+);
 const ANTHROPIC_MODERN_MODEL_PREFIXES = [
+  ...MULTIVERSE_ANTHROPIC_FORWARD_COMPAT.map(([modelId]) => modelId),
   "claude-opus-4-7",
   "claude-opus-4-6",
   "claude-sonnet-4-6",
@@ -196,6 +212,7 @@ function resolveAnthropic46ForwardCompatModel(params: {
   dashTemplateId: string;
   dotTemplateId: string;
   fallbackTemplateIds: readonly string[];
+  patch?: Partial<ProviderRuntimeModel>;
 }): ProviderRuntimeModel | undefined {
   const trimmedModelId = params.ctx.modelId.trim();
   const lower = normalizeLowercaseStringOrEmpty(trimmedModelId);
@@ -217,19 +234,22 @@ function resolveAnthropic46ForwardCompatModel(params: {
   }
   templateIds.push(...params.fallbackTemplateIds);
 
+  const cliPatch =
+    normalizeLowercaseStringOrEmpty(params.ctx.provider) === CLAUDE_CLI_BACKEND_ID
+      ? { provider: CLAUDE_CLI_BACKEND_ID }
+      : undefined;
+  const mergedPatch =
+    params.patch || cliPatch ? { ...params.patch, ...cliPatch } : undefined;
   return cloneFirstTemplateModel({
     providerId: PROVIDER_ID,
     modelId: trimmedModelId,
     templateIds,
     ctx: params.ctx,
-    patch:
-      normalizeLowercaseStringOrEmpty(params.ctx.provider) === CLAUDE_CLI_BACKEND_ID
-        ? { provider: CLAUDE_CLI_BACKEND_ID }
-        : undefined,
+    patch: mergedPatch,
   });
 }
 
-function resolveAnthropicForwardCompatModel(
+export function resolveAnthropicForwardCompatModel(
   ctx: ProviderResolveDynamicModelContext,
 ): ProviderRuntimeModel | undefined {
   return (
@@ -256,7 +276,38 @@ function resolveAnthropicForwardCompatModel(
       dashTemplateId: "claude-sonnet-4-5",
       dotTemplateId: "claude-sonnet-4.5",
       fallbackTemplateIds: ANTHROPIC_SONNET_TEMPLATE_MODEL_IDS,
-    })
+    }) ??
+    MULTIVERSE_ANTHROPIC_FORWARD_COMPAT.reduce<ProviderRuntimeModel | undefined>(
+      (resolved, [modelId, policy]) =>
+        resolved ??
+        resolveAnthropic46ForwardCompatModel({
+          ctx,
+          dashModelId: modelId,
+          dotModelId: modelId,
+          dashTemplateId: policy.gatewayTemplate!,
+          dotTemplateId: policy.gatewayTemplate!.replace("-4-5", "-4.5"),
+          fallbackTemplateIds: ANTHROPIC_SONNET_TEMPLATE_MODEL_IDS,
+          patch: {
+            ...(policy.api === undefined
+              ? {}
+              : { api: policy.api as ProviderRuntimeModel["api"] }),
+            ...(policy.baseUrl === undefined ? {} : { baseUrl: policy.baseUrl }),
+            ...(policy.input === undefined
+              ? {}
+              : { input: policy.input as ProviderRuntimeModel["input"] }),
+            ...(policy.contextTokens === undefined
+              ? {}
+              : { contextTokens: policy.contextTokens }),
+            ...(policy.contextWindow === undefined
+              ? {}
+              : { contextWindow: policy.contextWindow }),
+            ...(policy.maxTokens === undefined ? {} : { maxTokens: policy.maxTokens }),
+            ...(policy.reasoning === undefined ? {} : { reasoning: policy.reasoning }),
+            ...(policy.cost === undefined ? {} : { cost: policy.cost }),
+          },
+        }),
+      undefined,
+    )
   );
 }
 
@@ -266,7 +317,8 @@ function shouldUseAnthropicAdaptiveThinkingDefault(modelId: string): boolean {
     lowerModelId.startsWith(ANTHROPIC_OPUS_46_MODEL_ID) ||
     lowerModelId.startsWith(ANTHROPIC_OPUS_46_DOT_MODEL_ID) ||
     lowerModelId.startsWith(ANTHROPIC_SONNET_46_MODEL_ID) ||
-    lowerModelId.startsWith(ANTHROPIC_SONNET_46_DOT_MODEL_ID)
+    lowerModelId.startsWith(ANTHROPIC_SONNET_46_DOT_MODEL_ID) ||
+    requiresAnthropicMandatoryAdaptiveThinking(modelId)
   );
 }
 
@@ -278,8 +330,34 @@ function isAnthropicOpus47Model(modelId: string): boolean {
   );
 }
 
+// Backported behavioral gates from upstream `main` (see model-contracts):
+// claude-sonnet-5 and claude-fable-5 support adaptive thinking and native
+// xhigh/max effort, and claude-fable-5 additionally *requires* adaptive
+// thinking (main's requiresClaudeMandatoryAdaptiveThinking). The
+// default-sampling gate (requiresClaudeDefaultSampling) has no v2026.4.20
+// provider hook, so it is intentionally not reproduced here.
+// Both gates read the generated policy: `adaptiveThinking` is "supported" or
+// "required" (the latter meaning the provider REJECTS budget-based extended
+// thinking), and the effort ladder says whether native xhigh/max exist.
+function isAnthropicClaude5EffortModel(modelId: string): boolean {
+  return Boolean(multiverseModelPolicy(modelId)?.thinkingEfforts?.includes("xhigh"));
+}
+
+function requiresAnthropicMandatoryAdaptiveThinking(modelId: string): boolean {
+  return multiverseModelPolicy(modelId)?.adaptiveThinking === "required";
+}
+
+function supportsAnthropicPolicyAdaptiveThinking(modelId: string): boolean {
+  const declared = multiverseModelPolicy(modelId)?.adaptiveThinking;
+  return declared === "supported" || declared === "required";
+}
+
 function supportsAnthropicAdaptiveThinking(modelId: string): boolean {
-  return shouldUseAnthropicAdaptiveThinkingDefault(modelId) || isAnthropicOpus47Model(modelId);
+  return (
+    shouldUseAnthropicAdaptiveThinkingDefault(modelId) ||
+    isAnthropicOpus47Model(modelId) ||
+    supportsAnthropicPolicyAdaptiveThinking(modelId)
+  );
 }
 
 function matchesAnthropicModernModel(modelId: string): boolean {
@@ -487,6 +565,10 @@ export function buildAnthropicProvider(): ProviderPlugin {
       normalizeAnthropicProviderConfigForProvider({ provider, providerConfig }),
     applyConfigDefaults: ({ config, env }) => applyAnthropicConfigDefaults({ config, env }),
     resolveDynamicModel: (ctx) => resolveAnthropicForwardCompatModel(ctx),
+    normalizeResolvedModel: ({ provider, model }) =>
+      normalizeLowercaseStringOrEmpty(provider) === PROVIDER_ID
+        ? applyMultiverseModelLimits(model)
+        : undefined,
     resolveSyntheticAuth: ({ provider }) =>
       normalizeLowercaseStringOrEmpty(provider) === CLAUDE_CLI_BACKEND_ID
         ? resolveClaudeCliSyntheticAuth()
@@ -494,9 +576,15 @@ export function buildAnthropicProvider(): ProviderPlugin {
     buildReplayPolicy: buildAnthropicReplayPolicy,
     isModernModelRef: ({ modelId }) => matchesAnthropicModernModel(modelId),
     resolveReasoningOutputMode: () => "native",
-    supportsXHighThinking: ({ modelId }) => isAnthropicOpus47Model(modelId),
+    supportsXHighThinking: ({ modelId }) =>
+      isAnthropicOpus47Model(modelId) ||
+      isAnthropicClaude5EffortModel(modelId) ||
+      multiverseDeclaresThinkingEffort(PROVIDER_ID, modelId, "xhigh"),
     supportsAdaptiveThinking: ({ modelId }) => supportsAnthropicAdaptiveThinking(modelId),
-    supportsMaxThinking: ({ modelId }) => isAnthropicOpus47Model(modelId),
+    supportsMaxThinking: ({ modelId }) =>
+      isAnthropicOpus47Model(modelId) ||
+      isAnthropicClaude5EffortModel(modelId) ||
+      multiverseDeclaresThinkingEffort(PROVIDER_ID, modelId, "max"),
     wrapStreamFn: wrapAnthropicProviderStream,
     resolveDefaultThinkingLevel: ({ modelId }) =>
       isAnthropicOpus47Model(modelId)

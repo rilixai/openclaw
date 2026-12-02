@@ -1,6 +1,15 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import {
+  getBudgetSnapshot,
+  registerBudgetAbort,
+  unregisterBudgetAbort,
+} from "../agents/budget-state.js";
+import { getForcedSandboxBoundaryFailureCode } from "../agents/exec-sandbox-lockdown.js";
 import type { ImageContent } from "../agents/command/types.js";
+import { isFailoverError } from "../agents/failover-error.js";
+import { isFallbackSummaryError } from "../agents/model-fallback.js";
+import type { EmbeddedAgentTerminalSignal } from "../agents/pi-embedded-runner/types.js";
 import { normalizeUsage, toOpenAiChatCompletionsUsage } from "../agents/usage.js";
 import { createDefaultDeps } from "../cli/deps.js";
 import { agentCommandFromIngress } from "../commands/agent.js";
@@ -33,6 +42,7 @@ import type { ResolvedGatewayAuth } from "./auth.js";
 import { sendJson, setSseHeaders, watchClientDisconnect, writeDone } from "./http-common.js";
 import { handleGatewayPostJsonEndpoint } from "./http-endpoint-helpers.js";
 import {
+  getHeader,
   resolveGatewayRequestContext,
   resolveOpenAiCompatModelOverride,
   resolveOpenAiCompatibleHttpOperatorScopes,
@@ -63,6 +73,55 @@ type OpenAiChatCompletionRequest = {
   messages?: unknown;
   user?: unknown;
 };
+
+type MultiVerseTerminalOutcome =
+  | "success"
+  | "model_termination"
+  | "provider_failure"
+  | "protocol_failure"
+  | "unresolved";
+
+type MultiVerseTerminalV1 = {
+  version: 1;
+  outcome: MultiVerseTerminalOutcome;
+  code: string;
+  session_id: string | null;
+  stop_reason: string | null;
+  disposition?: "setup_infra" | "transient_infra";
+  provider?: string;
+  model?: string;
+  http_status?: number;
+  boundary_failure_code?: string;
+};
+
+const MULTIVERSE_TERMINAL_HEADER = "x-openclaw-multiverse-terminal";
+const MULTIVERSE_SESSION_ID_HEADER = "x-openclaw-multiverse-session-id";
+const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const MULTIVERSE_TERMINAL_CODE_RE = /^[a-z0-9_.-]{1,128}$/;
+const PROVIDER_FAILURE_REASONS = new Set([
+  "auth",
+  "auth_permanent",
+  "format",
+  "rate_limit",
+  "overloaded",
+  "billing",
+  "timeout",
+  "model_not_found",
+  "session_expired",
+  "unknown",
+]);
+const MODEL_TERMINATION_REASONS = new Set([
+  "context_overflow",
+  "output_length",
+  "content_filter",
+  "image_size",
+  "token_budget",
+  "planning_only_retries_exhausted",
+  "reasoning_only_retries_exhausted",
+  "incomplete_assistant_turn",
+  "malformed_function_call",
+]);
+const SUCCESS_STOP_REASONS = new Set(["completed", "end_turn", "stop", "tool_calls", "tooluse"]);
 
 const DEFAULT_OPENAI_CHAT_COMPLETIONS_BODY_BYTES = 20 * 1024 * 1024;
 const IMAGE_ONLY_USER_MESSAGE = "User sent image(s) with no text.";
@@ -116,6 +175,7 @@ function buildAgentCommandInput(params: {
   prompt: { message: string; extraSystemPrompt?: string; images?: ImageContent[] };
   modelOverride?: string;
   sessionKey: string;
+  sessionId?: string;
   runId: string;
   messageChannel: string;
   senderIsOwner: boolean;
@@ -127,6 +187,7 @@ function buildAgentCommandInput(params: {
     images: params.prompt.images,
     model: params.modelOverride,
     sessionKey: params.sessionKey,
+    sessionId: params.sessionId,
     runId: params.runId,
     deliver: false as const,
     messageChannel: params.messageChannel,
@@ -458,6 +519,302 @@ function resolveAgentResponseText(result: unknown): string {
   return content || "No response from OpenClaw.";
 }
 
+export function resolveNonErrorAgentResponseText(result: unknown): string {
+  const view = result as {
+    payloads?: Array<{ text?: string; isError?: boolean }>;
+    meta?: { finalAssistantVisibleText?: unknown };
+  } | null;
+  const meta = view?.meta;
+  if (meta && Object.hasOwn(meta, "finalAssistantVisibleText")) {
+    return typeof meta.finalAssistantVisibleText === "string" ? meta.finalAssistantVisibleText : "";
+  }
+  const payloads = view?.payloads;
+  if (!Array.isArray(payloads)) {
+    return "";
+  }
+  return payloads
+    .filter((payload) => payload?.isError !== true)
+    .map((payload) => (typeof payload.text === "string" ? payload.text : ""))
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+function numericHttpStatus(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599
+    ? value
+    : undefined;
+}
+
+function providerTerminalFromSignal(params: {
+  sessionId: string | null;
+  stopReason: string | null;
+  provider?: unknown;
+  model?: unknown;
+  reason?: unknown;
+  status?: unknown;
+}): MultiVerseTerminalV1 {
+  const reason = typeof params.reason === "string" ? params.reason : "";
+  const status = numericHttpStatus(params.status);
+  const setup =
+    reason === "auth" ||
+    reason === "auth_permanent" ||
+    reason === "billing" ||
+    reason === "model_not_found";
+  const transient = reason === "rate_limit" || reason === "overloaded" || reason === "timeout" || reason === "unknown";
+  if (!setup && !transient) {
+    return {
+      version: 1,
+      outcome: "unresolved",
+      code: "provider_failure_unclassified",
+      session_id: params.sessionId,
+      stop_reason: params.stopReason,
+    };
+  }
+  return {
+    version: 1,
+    outcome: "provider_failure",
+    code: reason,
+    session_id: params.sessionId,
+    stop_reason: params.stopReason,
+    disposition: setup ? "setup_infra" : "transient_infra",
+    ...(typeof params.provider === "string" ? { provider: params.provider } : {}),
+    ...(typeof params.model === "string" ? { model: params.model } : {}),
+    ...(status !== undefined ? { http_status: status } : {}),
+  };
+}
+
+function readTerminalSignal(value: unknown): EmbeddedAgentTerminalSignal | undefined {
+  if (!value || typeof value !== "object") {
+    return undefined;
+  }
+  const signal = value as Record<string, unknown>;
+  switch (signal.kind) {
+    case "success":
+      return typeof signal.stopReason === "string" &&
+        SUCCESS_STOP_REASONS.has(signal.stopReason.trim().toLowerCase())
+        ? (signal as EmbeddedAgentTerminalSignal)
+        : undefined;
+    case "provider_failure":
+      return typeof signal.reason === "string" &&
+        PROVIDER_FAILURE_REASONS.has(signal.reason) &&
+        typeof signal.provider === "string" &&
+        typeof signal.model === "string"
+        ? (signal as EmbeddedAgentTerminalSignal)
+        : undefined;
+    case "model_termination":
+      return typeof signal.reason === "string" && MODEL_TERMINATION_REASONS.has(signal.reason)
+        ? (signal as EmbeddedAgentTerminalSignal)
+        : undefined;
+    case "harness_failure":
+    case "unresolved":
+      return typeof signal.code === "string" && MULTIVERSE_TERMINAL_CODE_RE.test(signal.code)
+        ? (signal as EmbeddedAgentTerminalSignal)
+        : undefined;
+    default:
+      return undefined;
+  }
+}
+
+export function resolveMultiVerseTerminal(
+  result: unknown,
+  expectedSessionId: string,
+): MultiVerseTerminalV1 {
+  const resolved = resolveMultiVerseTerminalOutcome(result, expectedSessionId);
+  const boundaryFailureCode = getForcedSandboxBoundaryFailureCode();
+  if (!boundaryFailureCode) {
+    return resolved;
+  }
+  // The per-exec forced-sandbox cleanup latch is advisory evidence for the
+  // MultiVerse host, whose run-level terminal sweep at seal is the stronger,
+  // later proof of sandbox cleanliness. Keep the true terminal outcome and
+  // surface the latch as a sidecar instead of overwriting the outcome.
+  return { ...resolved, boundary_failure_code: boundaryFailureCode };
+}
+
+function resolveMultiVerseTerminalOutcome(
+  result: unknown,
+  expectedSessionId: string,
+): MultiVerseTerminalV1 {
+  if (!result || typeof result !== "object") {
+    return {
+      version: 1,
+      outcome: "protocol_failure",
+      code: "result_malformed",
+      session_id: null,
+      stop_reason: null,
+    };
+  }
+  const view = result as {
+    payloads?: unknown;
+    meta?: unknown;
+  };
+  const meta =
+    view.meta && typeof view.meta === "object" ? (view.meta as Record<string, unknown>) : {};
+  const agentMeta =
+    meta.agentMeta && typeof meta.agentMeta === "object"
+      ? (meta.agentMeta as Record<string, unknown>)
+      : {};
+  const sessionId = typeof agentMeta.sessionId === "string" ? agentMeta.sessionId : null;
+  const terminal = readTerminalSignal(meta.terminal);
+  const stopReason = terminal?.kind === "success" ? terminal.stopReason : null;
+  const base = {
+    version: 1 as const,
+    session_id: sessionId,
+    stop_reason: stopReason,
+  };
+
+  if (sessionId !== expectedSessionId) {
+    return {
+      ...base,
+      outcome: "protocol_failure",
+      code: sessionId === null ? "session_id_missing" : "session_id_mismatch",
+    };
+  }
+
+  // Internal session/reset/model-switch aborts do not necessarily trip the
+  // HTTP request's AbortController. Prior text and an old end_turn reason
+  // must not convert an interrupted execution into a successful turn. A
+  // structured non-success terminal is more specific than the generic abort
+  // flag and retains its provider/model/harness attribution below.
+  if (meta.aborted === true && (!terminal || terminal.kind === "success")) {
+    return {
+      ...base,
+      outcome: "unresolved",
+      code: "request_aborted_unclassified",
+      stop_reason: null,
+    };
+  }
+
+  if (!terminal) {
+    return {
+      ...base,
+      outcome: "protocol_failure",
+      code: "terminal_signal_missing_or_malformed",
+    };
+  }
+
+  switch (terminal.kind) {
+    case "success":
+      return { ...base, outcome: "success", code: "completed" };
+    case "provider_failure":
+      return providerTerminalFromSignal({
+        sessionId,
+        stopReason: "error",
+        provider: terminal.provider,
+        model: terminal.model,
+        reason: terminal.reason,
+        status: terminal.status,
+      });
+    case "model_termination":
+      return { ...base, outcome: "model_termination", code: terminal.reason };
+    case "harness_failure":
+      return { ...base, outcome: "protocol_failure", code: terminal.code };
+    case "unresolved":
+      return { ...base, outcome: "unresolved", code: terminal.code };
+    default:
+      return { ...base, outcome: "protocol_failure", code: "terminal_signal_unsupported" };
+  }
+}
+
+export function resolveMultiVerseThrownTerminal(
+  error: unknown,
+  expectedSessionId: string,
+): MultiVerseTerminalV1 {
+  if (isFailoverError(error)) {
+    return providerTerminalFromSignal({
+      sessionId: expectedSessionId,
+      stopReason: "error",
+      provider: error.provider,
+      model: error.model,
+      reason: error.reason,
+      status: error.status,
+    });
+  }
+  if (isFallbackSummaryError(error)) {
+    const attempt = error.attempts.toReversed().find((candidate) => candidate.reason);
+    if (attempt) {
+      return providerTerminalFromSignal({
+        sessionId: expectedSessionId,
+        stopReason: "error",
+        provider: attempt.provider,
+        model: attempt.model,
+        reason: attempt.reason,
+        status: attempt.status,
+      });
+    }
+    return {
+      version: 1,
+      outcome: "unresolved",
+      code: "fallback_unclassified",
+      session_id: expectedSessionId,
+      stop_reason: "error",
+    };
+  }
+  return {
+    version: 1,
+    outcome: "unresolved",
+    code: "gateway_exception_unclassified",
+    session_id: expectedSessionId,
+    stop_reason: "error",
+  };
+}
+
+export function resolveMultiVerseAbortTerminal(
+  reason: unknown,
+  expectedSessionId: string,
+): MultiVerseTerminalV1 {
+  if (reason === "token-budget") {
+    return {
+      version: 1,
+      outcome: "model_termination",
+      code: "token_budget",
+      session_id: expectedSessionId,
+      stop_reason: null,
+    };
+  }
+  return {
+    version: 1,
+    outcome: "unresolved",
+    code: "request_aborted_unclassified",
+    session_id: expectedSessionId,
+    stop_reason: null,
+  };
+}
+
+function sendMultiVerseTerminalOnlyResponse(params: {
+  res: ServerResponse;
+  runId: string;
+  model: string;
+  terminal: MultiVerseTerminalV1;
+  compactionModelCallsBefore: number;
+}): void {
+  const compactionModelCalls = resolveCompactionModelCallDelta(
+    params.compactionModelCallsBefore,
+  );
+  sendJson(params.res, 200, {
+    id: params.runId,
+    object: "chat.completion",
+    created: Math.floor(Date.now() / 1000),
+    model: params.model,
+    choices: [],
+    usage: {
+      prompt_tokens: 0,
+      completion_tokens: 0,
+      total_tokens: 0,
+      compaction_model_calls: compactionModelCalls,
+    },
+    openclaw_terminal: params.terminal,
+  });
+}
+
+function resolveCompactionModelCallDelta(before: number): number {
+  const after = getBudgetSnapshot().compactionModelCalls;
+  if (after < before) {
+    throw new Error("MultiVerse compaction model-call counter regressed");
+  }
+  return after - before;
+}
+
 type AgentUsageMeta = {
   input?: number;
   output?: number;
@@ -526,6 +883,25 @@ export async function handleOpenAiHttpRequest(
 
   const payload = coerceRequest(handled.body);
   const stream = Boolean(payload.stream);
+  const multiVerseTerminalRequested = getHeader(req, MULTIVERSE_TERMINAL_HEADER)?.trim() === "1";
+  const requestedMultiVerseSessionId = getHeader(req, MULTIVERSE_SESSION_ID_HEADER)?.trim();
+  if (multiVerseTerminalRequested) {
+    if (!requestedMultiVerseSessionId || !SESSION_ID_RE.test(requestedMultiVerseSessionId)) {
+      sendJson(res, 400, {
+        error: { message: "Invalid MultiVerse session binding.", type: "invalid_request_error" },
+      });
+      return true;
+    }
+    if (stream) {
+      sendJson(res, 400, {
+        error: {
+          message: "MultiVerse structured terminal mode does not support streaming.",
+          type: "invalid_request_error",
+        },
+      });
+      return true;
+    }
+  }
   const streamIncludeUsage = stream && resolveIncludeUsageForStreaming(payload);
   const model = typeof payload.model === "string" ? payload.model : "openclaw";
   const user = typeof payload.user === "string" ? payload.user : undefined;
@@ -578,6 +954,11 @@ export async function handleOpenAiHttpRequest(
   const runId = `chatcmpl_${randomUUID()}`;
   const deps = createDefaultDeps();
   const abortController = new AbortController();
+  const compactionModelCallsBefore = getBudgetSnapshot().compactionModelCalls;
+  // multiverse-patch: expose this in-flight call to POST /budget/abort. Removed
+  // again in the finally blocks below so the registry never holds stale
+  // controllers.
+  registerBudgetAbort(abortController);
   const commandInput = buildAgentCommandInput({
     prompt: {
       message: prompt.message,
@@ -586,6 +967,7 @@ export async function handleOpenAiHttpRequest(
     },
     modelOverride,
     sessionKey,
+    sessionId: multiVerseTerminalRequested ? requestedMultiVerseSessionId : undefined,
     runId,
     messageChannel,
     abortSignal: abortController.signal,
@@ -598,11 +980,64 @@ export async function handleOpenAiHttpRequest(
       const result = await agentCommandFromIngress(commandInput, defaultRuntime, deps);
 
       if (abortController.signal.aborted) {
+        if (multiVerseTerminalRequested && requestedMultiVerseSessionId && !res.headersSent) {
+          sendMultiVerseTerminalOnlyResponse({
+            res,
+            runId,
+            model,
+            terminal: resolveMultiVerseAbortTerminal(
+              abortController.signal.reason,
+              requestedMultiVerseSessionId,
+            ),
+            compactionModelCallsBefore,
+          });
+          return true;
+        }
+        // multiverse-patch: when /budget/abort fires while the client is still
+        // connected we must send a response so the client doesn't hang.
+        // Headers-not-sent guard lets the client-disconnect path no-op.
+        if (!res.headersSent) {
+          sendJson(res, 503, {
+            error: { message: "request aborted", type: "aborted" },
+          });
+        }
         return true;
       }
 
       const content = resolveAgentResponseText(result);
       const usage = resolveChatCompletionUsage(result);
+
+      if (multiVerseTerminalRequested && requestedMultiVerseSessionId) {
+        const compactionModelCalls = resolveCompactionModelCallDelta(
+          compactionModelCallsBefore,
+        );
+        const terminal = resolveMultiVerseTerminal(result, requestedMultiVerseSessionId);
+        const trustedContent = resolveNonErrorAgentResponseText(result);
+        sendJson(res, 200, {
+          id: runId,
+          object: "chat.completion",
+          created: Math.floor(Date.now() / 1000),
+          model,
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: trustedContent },
+              finish_reason:
+                terminal.code === "output_length"
+                  ? "length"
+                  : terminal.code === "content_filter"
+                    ? "content_filter"
+                    : "stop",
+            },
+          ],
+          usage: {
+            ...usage,
+            compaction_model_calls: compactionModelCalls,
+          },
+          openclaw_terminal: terminal,
+        });
+        return true;
+      }
 
       sendJson(res, 200, {
         id: runId,
@@ -620,6 +1055,34 @@ export async function handleOpenAiHttpRequest(
       });
     } catch (err) {
       if (abortController.signal.aborted) {
+        if (multiVerseTerminalRequested && requestedMultiVerseSessionId && !res.headersSent) {
+          sendMultiVerseTerminalOnlyResponse({
+            res,
+            runId,
+            model,
+            terminal: resolveMultiVerseAbortTerminal(
+              abortController.signal.reason,
+              requestedMultiVerseSessionId,
+            ),
+            compactionModelCallsBefore,
+          });
+          return true;
+        }
+        if (!res.headersSent) {
+          sendJson(res, 503, {
+            error: { message: "request aborted", type: "aborted" },
+          });
+        }
+        return true;
+      }
+      if (multiVerseTerminalRequested && requestedMultiVerseSessionId) {
+        sendMultiVerseTerminalOnlyResponse({
+          res,
+          runId,
+          model,
+          terminal: resolveMultiVerseThrownTerminal(err, requestedMultiVerseSessionId),
+          compactionModelCallsBefore,
+        });
         return true;
       }
       logWarn(`openai-compat: chat completion failed: ${String(err)}`);
@@ -628,6 +1091,7 @@ export async function handleOpenAiHttpRequest(
       });
     } finally {
       stopWatchingDisconnect();
+      unregisterBudgetAbort(abortController);
     }
     return true;
   }
@@ -774,6 +1238,7 @@ export async function handleOpenAiHttpRequest(
           data: { phase: "end" },
         });
       }
+      unregisterBudgetAbort(abortController);
     }
   })();
 

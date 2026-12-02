@@ -382,6 +382,7 @@ export async function loadCompactHooksHarness(): Promise<{
   vi.doMock("./extra-params.js", () => ({
     applyExtraParamsToAgent: applyExtraParamsToAgentMock,
     resolveAgentTransportOverride: resolveAgentTransportOverrideMock,
+    resolveCompactionModel: ({ model }: { model: unknown }) => model,
   }));
 
   vi.doMock("./tool-split.js", () => ({

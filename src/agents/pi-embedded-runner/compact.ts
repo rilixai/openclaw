@@ -70,8 +70,8 @@ import {
   consumeCompactionSafeguardCancelReason,
   setCompactionSafeguardCancelReason,
 } from "../pi-hooks/compaction-safeguard-runtime.js";
-import { applyPiCompactionSettingsFromConfig } from "../pi-settings.js";
 import { createPreparedEmbeddedPiSettingsManager } from "../pi-project-settings.js";
+import { applyPiCompactionSettingsFromConfig } from "../pi-settings.js";
 import { createOpenClawCodingTools } from "../pi-tools.js";
 import { wrapStreamFnTextTransforms } from "../plugin-text-transforms.js";
 import { registerProviderStreamForModel } from "../provider-stream.js";
@@ -109,7 +109,7 @@ import {
 } from "./compaction-safety-timeout.js";
 import { applyFinalEffectiveToolPolicy } from "./effective-tool-policy.js";
 import { buildEmbeddedExtensionFactories } from "./extensions.js";
-import { applyExtraParamsToAgent } from "./extra-params.js";
+import { applyExtraParamsToAgent, resolveCompactionModel } from "./extra-params.js";
 import { getDmHistoryLimitFromSessionKey, limitHistoryTurns } from "./history.js";
 import { log } from "./logger.js";
 import { hardenManualCompactionBoundary } from "./manual-compaction-boundary.js";
@@ -153,6 +153,19 @@ function hasRealConversationContent(
 
 function createCompactionDiagId(): string {
   return `cmp-${Date.now().toString(36)}-${generateSecureToken(4)}`;
+}
+
+const MULTIVERSE_COMPACTION_REASONING_CAPABLE_ENV =
+  "MULTIVERSE_OPENCLAW_COMPACTION_REASONING_CAPABLE";
+
+function applyMultiVerseCompactionReasoningCapability(
+  model: ProviderRuntimeModel,
+  capability = process.env[MULTIVERSE_COMPACTION_REASONING_CAPABLE_ENV],
+): ProviderRuntimeModel {
+  if (capability !== "1" || model.reasoning) {
+    return model;
+  }
+  return { ...model, reasoning: true };
 }
 
 function prepareCompactionSessionAgent(params: {
@@ -482,19 +495,29 @@ export async function compactEmbeddedPiSessionDirect(
       modelContextWindow: runtimeModelWithContext.contextWindow,
       defaultTokens: DEFAULT_CONTEXT_TOKENS,
     });
-    const effectiveModel = applyAuthHeaderOverride(
-      applyLocalNoAuthHeaderOverride(
-        ctxInfo.tokens < (runtimeModelWithContext.contextWindow ?? Infinity)
-          ? { ...runtimeModelWithContext, contextWindow: ctxInfo.tokens }
-          : runtimeModelWithContext,
-        apiKeyInfo,
+    const authenticatedModel = applyMultiVerseCompactionReasoningCapability(
+      applyAuthHeaderOverride(
+        applyLocalNoAuthHeaderOverride(
+          ctxInfo.tokens < (runtimeModelWithContext.contextWindow ?? Infinity)
+            ? { ...runtimeModelWithContext, contextWindow: ctxInfo.tokens }
+            : runtimeModelWithContext,
+          apiKeyInfo,
+        ),
+        // Skip header injection when runtime auth exchange produced a
+        // different credential — the SDK reads the exchanged token from
+        // authStorage automatically.
+        hasRuntimeAuthExchange ? null : apiKeyInfo,
+        params.config,
       ),
-      // Skip header injection when runtime auth exchange produced a
-      // different credential — the SDK reads the exchanged token from
-      // authStorage automatically.
-      hasRuntimeAuthExchange ? null : apiKeyInfo,
-      params.config,
     );
+
+    const effectiveModel = resolveCompactionModel({
+      model: authenticatedModel,
+      cfg: params.config,
+      provider,
+      modelId,
+      agentId: effectiveSkillAgentId,
+    });
 
     const runAbortController = new AbortController();
     const toolsRaw = createOpenClawCodingTools({
@@ -823,6 +846,7 @@ export async function compactEmbeddedPiSessionDirect(
         provider,
         modelId,
         model,
+        agentId: effectiveSkillAgentId,
       });
       const resourceLoader = new DefaultResourceLoader({
         cwd: resolvedWorkspace,
@@ -1228,6 +1252,7 @@ export const __testing = {
   estimateTokensAfterCompaction,
   buildBeforeCompactionHookMetrics,
   hardenManualCompactionBoundary,
+  applyMultiVerseCompactionReasoningCapability,
   resolveCompactionProviderStream,
   prepareCompactionSessionAgent,
   runBeforeCompactionHooks,

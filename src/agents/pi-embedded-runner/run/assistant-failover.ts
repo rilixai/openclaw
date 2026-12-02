@@ -73,7 +73,7 @@ export async function handleAssistantFailover(params: {
     failoverProvider: string;
     failoverModel: string;
     logFallbackDecision: (decision: "fallback_model", extra?: { status?: number }) => void;
-  }) => void;
+  }) => Promise<void>;
   maybeBackoffBeforeOverloadFailover: (reason: FailoverReason | null) => Promise<void>;
   advanceAuthProfile: () => Promise<boolean>;
 }): Promise<AssistantFailoverOutcome> {
@@ -142,7 +142,7 @@ export async function handleAssistantFailover(params: {
     }
 
     if (params.failoverReason === "rate_limit") {
-      params.maybeEscalateRateLimitProfileFallback({
+      await params.maybeEscalateRateLimitProfileFallback({
         failoverProvider: params.activeErrorContext.provider,
         failoverModel: params.activeErrorContext.model,
         logFallbackDecision: params.logAssistantFailoverDecision,
@@ -163,6 +163,8 @@ export async function handleAssistantFailover(params: {
         }),
       };
     }
+    // Pi has already exhausted same-profile retries using agent.continue().
+    // Do not start another attempt with the original user prompt here.
     if (params.idleTimedOut && params.allowSameModelIdleTimeoutRetry) {
       return sameModelIdleTimeoutRetry();
     }

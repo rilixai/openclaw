@@ -92,6 +92,7 @@ import {
   resolveMaxRunRetryIterations,
   resolveOverloadFailoverBackoffMs,
   resolveOverloadProfileRotationLimit,
+  resolveRateLimitFailoverBackoffMs,
   resolveRateLimitProfileRotationLimit,
   type RuntimeAuthState,
   scrubAnthropicRefusalMagic,
@@ -120,6 +121,11 @@ import {
 } from "./run/setup.js";
 import { mergeAttemptToolMediaPayloads } from "./run/tool-media-payloads.js";
 import {
+  incompleteAssistantTurnTerminal,
+  providerFailureTerminal,
+  terminalFromFinalState,
+} from "./terminal-signal.js";
+import {
   resolveLiveToolResultMaxChars,
   sessionLikelyHasOversizedToolResults,
   truncateOversizedToolResultsInSession,
@@ -136,6 +142,8 @@ import { createUsageAccumulator, mergeUsageIntoAccumulator } from "./usage-accum
 type ApiKeyInfo = ResolvedProviderAuth;
 
 const MAX_SAME_MODEL_IDLE_TIMEOUT_RETRIES = 1;
+// Set by the Google transport (extensions/google/transport-stream.ts).
+const GOOGLE_MALFORMED_FUNCTION_CALL_ERROR = "Google finish reason MALFORMED_FUNCTION_CALL";
 
 function buildTraceToolSummary(params: {
   toolMetas: Array<{ toolName: string; meta?: string }>;
@@ -463,6 +471,7 @@ export async function runEmbeddedPiAgent(
 
       const MAX_TIMEOUT_COMPACTION_ATTEMPTS = 2;
       const MAX_OVERFLOW_COMPACTION_ATTEMPTS = 3;
+      const MAX_TRANSIENT_COMPACTION_ATTEMPTS = 3;
       const MAX_RUN_LOOP_ITERATIONS = resolveMaxRunRetryIterations(profileCandidates.length);
       let overflowCompactionAttempts = 0;
       let toolResultTruncationAttempted = false;
@@ -499,20 +508,27 @@ export async function runEmbeddedPiAgent(
       const overloadFailoverBackoffMs = resolveOverloadFailoverBackoffMs(params.config);
       const overloadProfileRotationLimit = resolveOverloadProfileRotationLimit(params.config);
       const rateLimitProfileRotationLimit = resolveRateLimitProfileRotationLimit(params.config);
-      const maybeEscalateRateLimitProfileFallback = (params: {
+      const rateLimitFailoverBackoffMs = resolveRateLimitFailoverBackoffMs(params.config);
+      const maybeEscalateRateLimitProfileFallback = async (params: {
         failoverProvider: string;
         failoverModel: string;
         logFallbackDecision: (decision: "fallback_model", extra?: { status?: number }) => void;
       }) => {
         rateLimitProfileRotations += 1;
-        if (rateLimitProfileRotations <= rateLimitProfileRotationLimit || !fallbackConfigured) {
+        if (rateLimitProfileRotations <= rateLimitProfileRotationLimit) {
+          // Apply configured profile-rotation backoff before failover. Native
+          // Pi owns same-profile retries of a pending generation.
+          await maybeBackoffBeforeFailover("rate_limit", rateLimitProfileRotations);
           return;
         }
+        // Surface exhausted profile-rotation budgets even without model fallback.
         const status = resolveFailoverStatus("rate_limit");
         log.warn(
-          `rate-limit profile rotation cap reached for ${sanitizeForLog(provider)}/${sanitizeForLog(modelId)} after ${rateLimitProfileRotations} rotations; escalating to model fallback`,
+          `rate-limit profile rotation cap reached for ${sanitizeForLog(provider)}/${sanitizeForLog(modelId)} after ${rateLimitProfileRotations} rotations`,
         );
-        params.logFallbackDecision("fallback_model", { status });
+        if (fallbackConfigured) {
+          params.logFallbackDecision("fallback_model", { status });
+        }
         throw new FailoverError(
           "The AI service is temporarily rate-limited. Please try again in a moment.",
           {
@@ -555,15 +571,33 @@ export async function runEmbeddedPiAgent(
         }
         return failoverReason;
       };
-      const maybeBackoffBeforeOverloadFailover = async (reason: FailoverReason | null) => {
-        if (reason !== "overloaded" || overloadFailoverBackoffMs <= 0) {
+      // multiverse-patch: exponential backoff with cap + jitter, matching the unified
+      // tenacity policy in multiverse (initial=baseMs, multiplier=2, cap=30s,
+      // jitter=±1s). When `attempt` is omitted we fall back to the flat base —
+      // preserves existing semantics for callers that don't track a counter.
+      const BACKOFF_CAP_MS = 30000;
+      const BACKOFF_JITTER_MS = 1000;
+      const maybeBackoffBeforeFailover = async (
+        reason: FailoverReason | null,
+        attempt: number = 1,
+      ) => {
+        const baseMs =
+          reason === "overloaded"
+            ? overloadFailoverBackoffMs
+            : reason === "rate_limit"
+              ? rateLimitFailoverBackoffMs
+              : 0;
+        if (baseMs <= 0) {
           return;
         }
+        const expMs = Math.min(baseMs * Math.pow(2, Math.max(0, attempt - 1)), BACKOFF_CAP_MS);
+        const jitter = Math.floor(Math.random() * BACKOFF_JITTER_MS);
+        const delayMs = Math.floor(expMs) + jitter;
         log.warn(
-          `overload backoff before failover for ${provider}/${modelId}: delayMs=${overloadFailoverBackoffMs}`,
+          `${reason} backoff before failover for ${provider}/${modelId}: attempt=${attempt} delayMs=${delayMs}`,
         );
         try {
-          await sleepWithAbort(overloadFailoverBackoffMs, params.abortSignal);
+          await sleepWithAbort(delayMs, params.abortSignal);
         } catch (err) {
           if (params.abortSignal?.aborted) {
             const abortErr = new Error("Operation aborted", { cause: err });
@@ -573,6 +607,10 @@ export async function runEmbeddedPiAgent(
           throw err;
         }
       };
+      // The overload call sites and handleAssistantFailover call the backoff
+      // under this name. It is the same function, so a call without an
+      // attempt count waits for the flat base delay.
+      const maybeBackoffBeforeOverloadFailover = maybeBackoffBeforeFailover;
       // Resolve the context engine once and reuse across retries to avoid
       // repeated initialization/connection overhead per attempt.
       ensureContextEnginesInitialized();
@@ -811,6 +849,11 @@ export async function runEmbeddedPiAgent(
           const lastAssistantUsage = normalizeUsage(sessionLastAssistant?.usage as UsageLike);
           const attemptUsage = attempt.attemptUsage ?? lastAssistantUsage;
           mergeUsageIntoAccumulator(usageAccumulator, attemptUsage);
+
+          // Per-attempt emission removed — model.usage is emitted per-LLM-call
+          // from pi-embedded-subscribe.recordAssistantUsage so external
+          // token-budget watchdogs (diagnostics-otel) get a true mid-loop
+          // signal rather than only at the end of the entire embedded run.
           // Keep prompt size from the latest model call so session totalTokens
           // reflects current context usage, not accumulated tool-loop usage.
           lastRunPromptUsage = lastAssistantUsage ?? attemptUsage;
@@ -1016,6 +1059,8 @@ export async function runEmbeddedPiAgent(
             );
             const isCompactionFailure = isCompactionFailureError(errorText);
             const hadAttemptLevelCompaction = attemptCompactionCount > 0;
+            let transientCompactionFailure: FailoverReason | null = null;
+            let compactionFailureMessage: string | undefined;
             // If this attempt already compacted (SDK auto-compaction), avoid immediately
             // running another explicit compaction for the same overflow trigger.
             if (
@@ -1048,10 +1093,8 @@ export async function runEmbeddedPiAgent(
                 `context overflow detected (attempt ${overflowCompactionAttempts}/${MAX_OVERFLOW_COMPACTION_ATTEMPTS}); attempting auto-compaction for ${provider}/${modelId}`,
               );
               let compactResult: Awaited<ReturnType<typeof contextEngine.compact>>;
-              await runOwnsCompactionBeforeHook("overflow recovery");
-              try {
-                const overflowCompactionRuntimeContext = {
-                  ...buildEmbeddedCompactionRuntimeContext({
+              const overflowCompactionRuntimeContext = {
+                ...buildEmbeddedCompactionRuntimeContext({
                     sessionKey: params.sessionKey,
                     messageChannel: params.messageChannel,
                     messageProvider: params.messageProvider,
@@ -1073,48 +1116,85 @@ export async function runEmbeddedPiAgent(
                     bashElevated: params.bashElevated,
                     extraSystemPrompt: params.extraSystemPrompt,
                     ownerNumbers: params.ownerNumbers,
-                  }),
-                  ...(attempt.promptCache ? { promptCache: attempt.promptCache } : {}),
-                  runId: params.runId,
-                  trigger: "overflow",
-                  ...(observedOverflowTokens !== undefined
-                    ? { currentTokenCount: observedOverflowTokens }
-                    : {}),
-                  diagId: overflowDiagId,
-                  attempt: overflowCompactionAttempts,
-                  maxAttempts: MAX_OVERFLOW_COMPACTION_ATTEMPTS,
-                };
-                compactResult = await contextEngine.compact({
-                  sessionId: params.sessionId,
-                  sessionKey: params.sessionKey,
-                  sessionFile: params.sessionFile,
-                  tokenBudget: ctxInfo.tokens,
-                  ...(observedOverflowTokens !== undefined
-                    ? { currentTokenCount: observedOverflowTokens }
-                    : {}),
-                  force: true,
-                  compactionTarget: "budget",
-                  runtimeContext: overflowCompactionRuntimeContext,
-                });
-                if (compactResult.ok && compactResult.compacted) {
-                  await runContextEngineMaintenance({
-                    contextEngine,
+                }),
+                ...(attempt.promptCache ? { promptCache: attempt.promptCache } : {}),
+                runId: params.runId,
+                trigger: "overflow",
+                ...(observedOverflowTokens !== undefined
+                  ? { currentTokenCount: observedOverflowTokens }
+                  : {}),
+                diagId: overflowDiagId,
+                attempt: overflowCompactionAttempts,
+                maxAttempts: MAX_OVERFLOW_COMPACTION_ATTEMPTS,
+              };
+              for (
+                let compactionAttempt = 1;
+                compactionAttempt <= MAX_TRANSIENT_COMPACTION_ATTEMPTS;
+                compactionAttempt += 1
+              ) {
+                await runOwnsCompactionBeforeHook("overflow recovery");
+                try {
+                  compactResult = await contextEngine.compact({
                     sessionId: params.sessionId,
                     sessionKey: params.sessionKey,
                     sessionFile: params.sessionFile,
-                    reason: "compaction",
+                    tokenBudget: ctxInfo.tokens,
+                    ...(observedOverflowTokens !== undefined
+                      ? { currentTokenCount: observedOverflowTokens }
+                      : {}),
+                    force: true,
+                    compactionTarget: "budget",
                     runtimeContext: overflowCompactionRuntimeContext,
                   });
+                  if (compactResult.ok && compactResult.compacted) {
+                    await runContextEngineMaintenance({
+                      contextEngine,
+                      sessionId: params.sessionId,
+                      sessionKey: params.sessionKey,
+                      sessionFile: params.sessionFile,
+                      reason: "compaction",
+                      runtimeContext: overflowCompactionRuntimeContext,
+                    });
+                  }
+                } catch (compactErr) {
+                  log.warn(
+                    `contextEngine.compact() threw during overflow recovery for ${provider}/${modelId}: ${String(compactErr)}`,
+                  );
+                  compactResult = {
+                    ok: false,
+                    compacted: false,
+                    reason: String(compactErr),
+                  };
                 }
-              } catch (compactErr) {
+
+                compactionFailureMessage = compactResult.compacted
+                  ? undefined
+                  : compactResult.reason;
+                const classifiedFailure = compactionFailureMessage
+                  ? classifyFailoverReason(compactionFailureMessage, { provider })
+                  : null;
+                transientCompactionFailure =
+                  classifiedFailure === "rate_limit" ||
+                  classifiedFailure === "overloaded" ||
+                  classifiedFailure === "timeout"
+                    ? classifiedFailure
+                    : null;
+                if (
+                  compactResult.compacted ||
+                  !transientCompactionFailure ||
+                  compactionAttempt === MAX_TRANSIENT_COMPACTION_ATTEMPTS
+                ) {
+                  break;
+                }
                 log.warn(
-                  `contextEngine.compact() threw during overflow recovery for ${provider}/${modelId}: ${String(compactErr)}`,
+                  `auto-compaction hit transient ${transientCompactionFailure} for ` +
+                    `${provider}/${modelId}; retrying compaction ` +
+                    `(${compactionAttempt + 1}/${MAX_TRANSIENT_COMPACTION_ATTEMPTS}) without truncating history`,
                 );
-                compactResult = {
-                  ok: false,
-                  compacted: false,
-                  reason: String(compactErr),
-                };
+                await maybeBackoffBeforeFailover(
+                  transientCompactionFailure,
+                  compactionAttempt,
+                );
               }
               await runOwnsCompactionAfterHook("overflow recovery", compactResult);
               if (compactResult.compacted) {
@@ -1150,7 +1230,7 @@ export async function runEmbeddedPiAgent(
                 `auto-compaction failed for ${provider}/${modelId}: ${compactResult.reason ?? "nothing to compact"}`,
               );
             }
-            if (!toolResultTruncationAttempted) {
+            if (!toolResultTruncationAttempted && !transientCompactionFailure) {
               const contextWindowTokens = ctxInfo.tokens;
               const toolResultMaxChars = resolveLiveToolResultMaxChars({
                 contextWindowTokens,
@@ -1200,7 +1280,10 @@ export async function runEmbeddedPiAgent(
                   `attempt=${overflowCompactionAttempts} maxAttempts=${MAX_OVERFLOW_COMPACTION_ATTEMPTS}`,
               );
             }
-            const kind = isCompactionFailure ? "compaction_failure" : "context_overflow";
+            const kind =
+              isCompactionFailure || transientCompactionFailure
+                ? "compaction_failure"
+                : "context_overflow";
             attempt.setTerminalLifecycleMeta?.({
               replayInvalid: resolveReplayInvalidForAttempt(),
               livenessState: "blocked",
@@ -1208,9 +1291,10 @@ export async function runEmbeddedPiAgent(
             return {
               payloads: [
                 {
-                  text:
-                    "Context overflow: prompt too large for the model. " +
-                    "Try /reset (or /new) to start a fresh session, or use a larger-context model.",
+                  text: transientCompactionFailure
+                    ? "The AI service could not compact this session because the provider is temporarily unavailable. Please try again."
+                    : "Context overflow: prompt too large for the model. " +
+                      "Try /reset (or /new) to start a fresh session, or use a larger-context model.",
                   isError: true,
                 },
               ],
@@ -1229,7 +1313,23 @@ export async function runEmbeddedPiAgent(
                 finalPromptText: attempt.finalPromptText,
                 replayInvalid: resolveReplayInvalidForAttempt(),
                 livenessState: "blocked",
-                error: { kind, message: errorText },
+                error: {
+                  kind,
+                  message: transientCompactionFailure
+                    ? (compactionFailureMessage ?? errorText)
+                    : errorText,
+                },
+                terminal:
+                  transientCompactionFailure
+                    ? providerFailureTerminal({
+                        reason: transientCompactionFailure,
+                        provider,
+                        model: model.id,
+                        unresolvedCode: "compaction_provider_failure_unclassified",
+                      })
+                    : kind === "context_overflow"
+                      ? { kind: "model_termination", reason: "context_overflow" }
+                      : { kind: "harness_failure", code: "compaction_failure" },
               },
             };
           }
@@ -1285,6 +1385,7 @@ export async function runEmbeddedPiAgent(
                   replayInvalid: resolveReplayInvalidForAttempt(),
                   livenessState: "blocked",
                   error: { kind: "role_ordering", message: errorText },
+                  terminal: { kind: "harness_failure", code: "role_ordering" },
                 },
               };
             }
@@ -1324,6 +1425,7 @@ export async function runEmbeddedPiAgent(
                   replayInvalid: resolveReplayInvalidForAttempt(),
                   livenessState: "blocked",
                   error: { kind: "image_size", message: errorText },
+                  terminal: { kind: "model_termination", reason: "image_size" },
                 },
               };
             }
@@ -1355,7 +1457,7 @@ export async function runEmbeddedPiAgent(
               aborted,
             });
             if (promptFailoverReason === "rate_limit") {
-              maybeEscalateRateLimitProfileFallback({
+              await maybeEscalateRateLimitProfileFallback({
                 failoverProvider: provider,
                 failoverModel: modelId,
                 logFallbackDecision: logPromptFailoverDecision,
@@ -1389,6 +1491,9 @@ export async function runEmbeddedPiAgent(
               await maybeBackoffBeforeOverloadFailover(promptFailoverReason);
               continue;
             }
+            // With no alternate profile, surface the error. Re-entering the
+            // attempt would append the user task again after partial execution.
+            // Transient same-profile retries belong to Pi's native retry loop.
             if (promptFailoverDecision.action === "rotate_profile") {
               promptFailoverDecision = resolveRunFailoverDecision({
                 stage: "prompt",
@@ -1447,6 +1552,20 @@ export async function runEmbeddedPiAgent(
                 stage: "prompt",
               });
               logPromptFailoverDecision("surface_error");
+            }
+            if (normalizedPromptFailover) {
+              throw normalizedPromptFailover;
+            }
+            if (promptFailoverReason && promptFailoverReason !== "unknown") {
+              throw new FailoverError(errorText, {
+                reason: promptFailoverReason,
+                provider: activeErrorContext.provider,
+                model: activeErrorContext.model,
+                profileId: lastProfileId,
+                status: promptErrorDetails.status ?? resolveFailoverStatus(promptFailoverReason),
+                code: promptErrorDetails.code,
+                cause: promptError instanceof Error ? promptError : undefined,
+              });
             }
             throw promptError;
           }
@@ -1695,6 +1814,12 @@ export async function runEmbeddedPiAgent(
                 finalAssistantRawText,
                 replayInvalid,
                 livenessState,
+                terminal: providerFailureTerminal({
+                  reason: "timeout",
+                  provider: activeErrorContext.provider,
+                  model: activeErrorContext.model,
+                  unresolvedCode: "model_timeout",
+                }),
               },
               didSendViaMessagingTool: attempt.didSendViaMessagingTool,
               didSendDeterministicApprovalPrompt: attempt.didSendDeterministicApprovalPrompt,
@@ -1852,6 +1977,10 @@ export async function runEmbeddedPiAgent(
                 finalAssistantRawText,
                 replayInvalid,
                 livenessState,
+                terminal: {
+                  kind: "model_termination",
+                  reason: "planning_only_retries_exhausted",
+                },
               },
               didSendViaMessagingTool: attempt.didSendViaMessagingTool,
               didSendDeterministicApprovalPrompt: attempt.didSendDeterministicApprovalPrompt,
@@ -1899,6 +2028,10 @@ export async function runEmbeddedPiAgent(
                 finalAssistantRawText,
                 replayInvalid,
                 livenessState,
+                terminal: {
+                  kind: "model_termination",
+                  reason: "reasoning_only_retries_exhausted",
+                },
               },
               didSendViaMessagingTool: attempt.didSendViaMessagingTool,
               didSendDeterministicApprovalPrompt: attempt.didSendDeterministicApprovalPrompt,
@@ -1942,7 +2075,14 @@ export async function runEmbeddedPiAgent(
           // use (resolveEmptyResponseRetryInstruction, reasoning-only, planning-
           // only), which short-circuit on attempt.replayMetadata.hadPotentialSideEffects.
           const silentErrorContent = sessionLastAssistant?.content as Array<unknown> | undefined;
+          // MultiVerse: a Gemini malformed function call is the model's own
+          // failure, scored like the other harnesses and not resubmitted.
+          const malformedFunctionCall =
+            !timedOut &&
+            sessionLastAssistant?.stopReason === "error" &&
+            sessionLastAssistant?.errorMessage === GOOGLE_MALFORMED_FUNCTION_CALL_ERROR;
           if (
+            !malformedFunctionCall &&
             incompleteTurnText &&
             !aborted &&
             !promptError &&
@@ -2008,6 +2148,26 @@ export async function runEmbeddedPiAgent(
                 finalAssistantRawText,
                 replayInvalid,
                 livenessState,
+                terminal: malformedFunctionCall
+                  ? { kind: "model_termination", reason: "malformed_function_call" }
+                  : incompleteStopReason === "error" || timedOut
+                    ? providerFailureTerminal({
+                        reason: timedOut ? "timeout" : assistantFailoverReason,
+                        provider: activeErrorContext.provider,
+                        model: activeErrorContext.model,
+                        unresolvedCode: "incomplete_assistant_turn_unclassified",
+                      })
+                    : aborted || incompleteStopReason === "aborted"
+                      ? { kind: "unresolved", code: "request_aborted_unclassified" }
+                      : incompleteAssistantTurnTerminal({
+                          stopReason: incompleteStopReason,
+                          responseText: finalAssistantVisibleText ?? "",
+                          yieldDetected: attempt.yieldDetected,
+                          replayInvalid,
+                          livenessState,
+                          provider: activeErrorContext.provider,
+                          model: activeErrorContext.model,
+                        }),
               },
               didSendViaMessagingTool: attempt.didSendViaMessagingTool,
               didSendDeterministicApprovalPrompt: attempt.didSendDeterministicApprovalPrompt,
@@ -2047,6 +2207,18 @@ export async function runEmbeddedPiAgent(
             : attempt.yieldDetected
               ? "end_turn"
               : (sessionLastAssistant?.stopReason as string | undefined);
+          const terminal = malformedFunctionCall
+            ? ({ kind: "model_termination", reason: "malformed_function_call" } as const)
+            : timedOut || sessionLastAssistant?.stopReason === "error"
+              ? providerFailureTerminal({
+                  reason: timedOut ? "timeout" : assistantFailoverReason,
+                  provider: activeErrorContext.provider,
+                  model: activeErrorContext.model,
+                  unresolvedCode: "assistant_error_unclassified",
+                })
+              : aborted
+                ? { kind: "unresolved" as const, code: "request_aborted_unclassified" }
+                : terminalFromFinalState({ stopReason });
           attempt.setTerminalLifecycleMeta?.({
             replayInvalid,
             livenessState,
@@ -2063,6 +2235,7 @@ export async function runEmbeddedPiAgent(
               finalAssistantRawText,
               replayInvalid,
               livenessState,
+              terminal,
               // Handle client tool calls (OpenResponses hosted tools)
               // Propagate the LLM stop reason so callers (lifecycle events,
               // ACP bridge) can distinguish end_turn from max_tokens.

@@ -10,6 +10,11 @@ import {
   type ProviderPlugin,
 } from "openclaw/plugin-sdk/provider-model-shared";
 import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/text-runtime";
+import {
+  applyMultiverseModelLimits,
+  multiverseDeclaresThinkingEffort,
+  multiverseModelPolicy,
+} from "openclaw/plugin-sdk/provider-stream-shared";
 import { isOpenAIApiBaseUrl } from "./base-url.js";
 import { applyOpenAIConfig, OPENAI_DEFAULT_MODEL } from "./default-models.js";
 import {
@@ -25,7 +30,7 @@ const OPENAI_GPT_54_MODEL_ID = "gpt-5.4";
 const OPENAI_GPT_54_PRO_MODEL_ID = "gpt-5.4-pro";
 const OPENAI_GPT_54_MINI_MODEL_ID = "gpt-5.4-mini";
 const OPENAI_GPT_54_NANO_MODEL_ID = "gpt-5.4-nano";
-const OPENAI_GPT_54_CONTEXT_TOKENS = 1_050_000;
+const OPENAI_GPT_54_CONTEXT_TOKENS = 1_050_000; // Measured against the live API: input is accepted up to ~922k, which is 1,050,000 total minus 128k reserved output. Upstream main lists 272_000.
 const OPENAI_GPT_54_PRO_CONTEXT_TOKENS = 1_050_000;
 const OPENAI_GPT_54_MINI_CONTEXT_TOKENS = 400_000;
 const OPENAI_GPT_54_NANO_CONTEXT_TOKENS = 400_000;
@@ -44,11 +49,38 @@ const OPENAI_GPT_54_NANO_COST = {
   cacheRead: 0.02,
   cacheWrite: 0,
 } as const;
+// Backported from upstream `main`: gpt-5.5 postdates v2026.4.20's catalog.
+// Clone the real gpt-5.2 template row (same as gpt-5.4) and patch with the
+// upstream gpt-5.5 cost/context so `openai/gpt-5.5` resolves natively.
+const OPENAI_GPT_55_MODEL_ID = "gpt-5.5";
+const OPENAI_GPT_55_CONTEXT_TOKENS = 1_000_000;
+const OPENAI_GPT_55_COST = { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 0 } as const;
+// Backported from upstream `main`: the gpt-5.6 line ships as sol/terra/luna
+// variants. Clone the real gpt-5.2 template (v2026.4.20 has no gpt-5.5 catalog
+// row) and patch with main's per-variant cost and context window. main's
+// thinkingLevelMap is omitted — that plumbing doesn't exist at v2026.4.20.
+const OPENAI_GPT_56_SOL_MODEL_ID = "gpt-5.6-sol";
+const OPENAI_GPT_56_TERRA_MODEL_ID = "gpt-5.6-terra";
+const OPENAI_GPT_56_LUNA_MODEL_ID = "gpt-5.6-luna";
+const OPENAI_GPT_56_CONTEXT_TOKENS = 1_050_000; // Mirrors upstream main.
+const OPENAI_GPT_56_SOL_COST = { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 6.25 } as const;
+const OPENAI_GPT_56_TERRA_COST = {
+  input: 2.5,
+  output: 15,
+  cacheRead: 0.25,
+  cacheWrite: 3.125,
+} as const;
+const OPENAI_GPT_56_LUNA_COST = { input: 1, output: 6, cacheRead: 0.1, cacheWrite: 1.25 } as const;
+const OPENAI_GPT_56_TEMPLATE_MODEL_IDS = ["gpt-5.2"] as const;
 const OPENAI_GPT_54_TEMPLATE_MODEL_IDS = ["gpt-5.2"] as const;
 const OPENAI_GPT_54_PRO_TEMPLATE_MODEL_IDS = ["gpt-5.2-pro", "gpt-5.2"] as const;
 const OPENAI_GPT_54_MINI_TEMPLATE_MODEL_IDS = ["gpt-5-mini"] as const;
 const OPENAI_GPT_54_NANO_TEMPLATE_MODEL_IDS = ["gpt-5-nano", "gpt-5-mini"] as const;
 const OPENAI_XHIGH_MODEL_IDS = [
+  "gpt-5.6-sol",
+  "gpt-5.6-terra",
+  "gpt-5.6-luna",
+  "gpt-5.5",
   "gpt-5.4",
   "gpt-5.4-pro",
   "gpt-5.4-mini",
@@ -56,12 +88,17 @@ const OPENAI_XHIGH_MODEL_IDS = [
   "gpt-5.2",
 ] as const;
 const OPENAI_MODERN_MODEL_IDS = [
+  "gpt-5.6-sol",
+  "gpt-5.6-terra",
+  "gpt-5.6-luna",
+  "gpt-5.5",
   "gpt-5.4",
   "gpt-5.4-pro",
   "gpt-5.4-mini",
   "gpt-5.4-nano",
   "gpt-5.2",
 ] as const;
+
 const OPENAI_DIRECT_SPARK_MODEL_ID = "gpt-5.3-codex-spark";
 const SUPPRESSED_SPARK_PROVIDERS = new Set(["openai", "azure-openai-responses"]);
 function shouldUseOpenAIResponsesTransport(params: {
@@ -96,14 +133,70 @@ function normalizeOpenAITransport(model: ProviderRuntimeModel): ProviderRuntimeM
   };
 }
 
-function resolveOpenAIGpt54ForwardCompatModel(
+export function resolveOpenAIGpt54ForwardCompatModel(
   ctx: ProviderResolveDynamicModelContext,
 ): ProviderRuntimeModel | undefined {
   const trimmedModelId = ctx.modelId.trim();
   const lower = normalizeLowercaseStringOrEmpty(trimmedModelId);
   let templateIds: readonly string[];
   let patch: Partial<ProviderRuntimeModel>;
-  if (lower === OPENAI_GPT_54_MODEL_ID) {
+  // MultiVerse: a registered model the pinned catalog predates declares its own
+  // template and contract, generated into the model policy. Checked first so
+  // registering a model is the only edit; the hardcoded branches below remain
+  // as the upstream-`main` backport for ids MultiVerse does not register.
+  const mvPolicy = multiverseModelPolicy(lower);
+  if (mvPolicy?.gatewayTemplate) {
+    templateIds = [mvPolicy.gatewayTemplate];
+    const contextTokens = mvPolicy.contextTokens ?? mvPolicy.contextWindow;
+    patch = {
+      api: (mvPolicy.api ?? "openai-responses") as ProviderRuntimeModel["api"],
+      provider: PROVIDER_ID,
+      baseUrl: mvPolicy.baseUrl ?? "https://api.openai.com/v1",
+      reasoning: mvPolicy.reasoning ?? true,
+      input: (mvPolicy.input ?? ["text", "image"]) as ProviderRuntimeModel["input"],
+      ...(mvPolicy.cost === undefined ? {} : { cost: mvPolicy.cost }),
+      ...(mvPolicy.contextWindow === undefined
+        ? {}
+        : { contextWindow: mvPolicy.contextWindow }),
+      ...(contextTokens === undefined ? {} : { contextTokens }),
+      ...(mvPolicy.maxTokens === undefined ? {} : { maxTokens: mvPolicy.maxTokens }),
+    };
+  } else if (
+    lower === OPENAI_GPT_56_SOL_MODEL_ID ||
+    lower === OPENAI_GPT_56_TERRA_MODEL_ID ||
+    lower === OPENAI_GPT_56_LUNA_MODEL_ID
+  ) {
+    templateIds = OPENAI_GPT_56_TEMPLATE_MODEL_IDS;
+    const cost =
+      lower === OPENAI_GPT_56_SOL_MODEL_ID
+        ? OPENAI_GPT_56_SOL_COST
+        : lower === OPENAI_GPT_56_TERRA_MODEL_ID
+          ? OPENAI_GPT_56_TERRA_COST
+          : OPENAI_GPT_56_LUNA_COST;
+    patch = {
+      api: "openai-responses",
+      provider: PROVIDER_ID,
+      baseUrl: "https://api.openai.com/v1",
+      reasoning: true,
+      input: ["text", "image"],
+      cost,
+      contextWindow: OPENAI_GPT_56_CONTEXT_TOKENS,
+      contextTokens: OPENAI_GPT_56_CONTEXT_TOKENS,
+      maxTokens: OPENAI_GPT_54_MAX_TOKENS,
+    };
+  } else if (lower === OPENAI_GPT_55_MODEL_ID) {
+    templateIds = OPENAI_GPT_54_TEMPLATE_MODEL_IDS;
+    patch = {
+      api: "openai-responses",
+      provider: PROVIDER_ID,
+      baseUrl: "https://api.openai.com/v1",
+      reasoning: true,
+      input: ["text", "image"],
+      cost: OPENAI_GPT_55_COST,
+      contextWindow: OPENAI_GPT_55_CONTEXT_TOKENS,
+      maxTokens: OPENAI_GPT_54_MAX_TOKENS,
+    };
+  } else if (lower === OPENAI_GPT_54_MODEL_ID) {
     templateIds = OPENAI_GPT_54_TEMPLATE_MODEL_IDS;
     patch = {
       api: "openai-responses",
@@ -208,7 +301,7 @@ export function buildOpenAIProvider(): ProviderPlugin {
       if (normalizeProviderId(ctx.provider) !== PROVIDER_ID) {
         return undefined;
       }
-      return normalizeOpenAITransport(ctx.model);
+      return applyMultiverseModelLimits(normalizeOpenAITransport(ctx.model));
     },
     normalizeTransport: ({ provider, api, baseUrl }) =>
       shouldUseOpenAIResponsesTransport({ provider, api, baseUrl })
@@ -218,7 +311,11 @@ export function buildOpenAIProvider(): ProviderPlugin {
     matchesContextOverflowError: ({ errorMessage }) =>
       /content_filter.*(?:prompt|input).*(?:too long|exceed)/i.test(errorMessage),
     resolveReasoningOutputMode: () => "native",
-    supportsXHighThinking: ({ modelId }) => matchesExactOrPrefix(modelId, OPENAI_XHIGH_MODEL_IDS),
+    supportsXHighThinking: ({ modelId }) =>
+      matchesExactOrPrefix(modelId, OPENAI_XHIGH_MODEL_IDS) ||
+      multiverseDeclaresThinkingEffort(PROVIDER_ID, modelId, "xhigh"),
+    supportsMaxThinking: ({ modelId }) =>
+      multiverseDeclaresThinkingEffort(PROVIDER_ID, modelId, "max"),
     isModernModelRef: ({ modelId }) => matchesExactOrPrefix(modelId, OPENAI_MODERN_MODEL_IDS),
     buildMissingAuthMessage: (ctx) => {
       if (ctx.provider !== PROVIDER_ID || ctx.listProfileIds("openai-codex").length === 0) {

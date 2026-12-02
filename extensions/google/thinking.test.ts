@@ -1,10 +1,36 @@
 import { describe, expect, it } from "vitest";
+import { multiverseModelPolicyEntries } from "./multiverse-model-policy.js";
 import {
   resolveGoogleGemini3ThinkingLevel,
   sanitizeGoogleThinkingPayload,
 } from "./thinking-api.js";
 
 describe("google thinking policy", () => {
+  // A registered ladder is exact: rungs on it are sent as themselves, "off"
+  // sends no level, and an off-ladder level fails instead of being remapped.
+  const declaredLadders = multiverseModelPolicyEntries().filter(
+    ([, policy]) => policy.provider === "google" && policy.thinkingEfforts?.length,
+  );
+  it.each(declaredLadders)("applies %s's declared ladder exactly", (modelId, policy) => {
+    const ladder = policy.thinkingEfforts!;
+    for (const rung of ladder) {
+      expect(
+        resolveGoogleGemini3ThinkingLevel({ modelId, thinkingLevel: rung as never }),
+      ).toBe(rung.toUpperCase());
+    }
+    expect(resolveGoogleGemini3ThinkingLevel({ modelId, thinkingLevel: "off" })).toBeUndefined();
+    expect(
+      resolveGoogleGemini3ThinkingLevel({ modelId: `google/${modelId}`, thinkingBudget: 0 }),
+    ).toBeUndefined();
+    for (const level of ["minimal", "low", "medium", "high", "xhigh", "max"]) {
+      if (!ladder.includes(level)) {
+        expect(() =>
+          resolveGoogleGemini3ThinkingLevel({ modelId, thinkingLevel: level as never }),
+        ).toThrow(/outside the registered ladder/);
+      }
+    }
+  });
+
   it.each([
     ["off", "LOW"],
     ["minimal", "LOW"],

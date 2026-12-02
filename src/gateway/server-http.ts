@@ -9,6 +9,12 @@ import { createServer as createHttpsServer } from "node:https";
 import type { TlsOptions } from "node:tls";
 import type { WebSocketServer } from "ws";
 import { A2UI_PATH, CANVAS_WS_PATH, handleA2uiHttpRequest } from "../canvas-host/a2ui.js";
+import {
+  handleBudgetAbortRequest,
+  handleBudgetUsageRequest,
+  isBudgetAbortPath,
+  isBudgetUsagePath,
+} from "./budget-http.js";
 import type { CanvasHostHandler } from "../canvas-host/server.js";
 import { resolveBundledChannelGatewayAuthBypassPaths } from "../channels/plugins/gateway-auth-bypass.js";
 import { loadConfig } from "../config/config.js";
@@ -956,6 +962,20 @@ export function createGatewayHttpServer(opts: {
               allowRealIpFallback,
               rateLimiter,
             }),
+        });
+      }
+      // multiverse-patch: token-budget watchdog endpoints. Unauthenticated by
+      // design — gateway is bound to localhost in our harness.
+      if (isBudgetUsagePath(requestPath)) {
+        requestStages.push({
+          name: "budget-usage",
+          run: () => handleBudgetUsageRequest(req, res),
+        });
+      }
+      if (isBudgetAbortPath(requestPath)) {
+        requestStages.push({
+          name: "budget-abort",
+          run: () => handleBudgetAbortRequest(req, res),
         });
       }
       if (isSessionKillPath(requestPath)) {

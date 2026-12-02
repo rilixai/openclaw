@@ -12,6 +12,10 @@ import {
   resolveImplicitProviders,
   type ProviderConfig,
 } from "./models-config.providers.js";
+import {
+  filterVertexProviders,
+  hasVertexProvider,
+} from "./vertex-provider-guard.js";
 
 type ModelsConfig = NonNullable<OpenClawConfig["models"]>;
 export type ResolveImplicitProvidersForModelsJson = (params: {
@@ -97,12 +101,18 @@ export async function planOpenClawModelsJsonWithDeps(
 ): Promise<ModelsJsonPlan> {
   const { cfg, agentDir, env } = params;
   const providers = await resolveProvidersForModelsJsonWithDeps({ cfg, agentDir, env }, deps);
+  const mode = cfg.models?.mode ?? "merge";
+  const existingMergeProviders =
+    mode === "merge" && isRecord(params.existingParsed) && isRecord(params.existingParsed.providers)
+      ? params.existingParsed.providers
+      : undefined;
+  const mustCleanVertexMergeProviders =
+    existingMergeProviders !== undefined && hasVertexProvider(existingMergeProviders);
 
-  if (Object.keys(providers).length === 0) {
+  if (Object.keys(providers).length === 0 && !mustCleanVertexMergeProviders) {
     return { action: "skip" };
   }
 
-  const mode = cfg.models?.mode ?? "merge";
   const secretRefManagedProviders = new Set<string>();
   const normalizedProviders =
     normalizeProviders({
@@ -127,7 +137,8 @@ export async function planOpenClawModelsJsonWithDeps(
       sourceSecretDefaults: params.sourceConfigForSecrets?.secrets?.defaults,
       secretRefManagedProviders,
     }) ?? mergedProviders;
-  const finalProviders = applyNativeStreamingUsageCompat(secretEnforcedProviders);
+  const vertexFilteredProviders = filterVertexProviders(secretEnforcedProviders);
+  const finalProviders = applyNativeStreamingUsageCompat(vertexFilteredProviders);
   const nextContents = `${JSON.stringify({ providers: finalProviders }, null, 2)}\n`;
 
   if (params.existingRaw === nextContents) {

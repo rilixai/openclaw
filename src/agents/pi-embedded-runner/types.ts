@@ -1,4 +1,5 @@
 import type { CliSessionBinding, SessionSystemPromptReport } from "../../config/sessions/types.js";
+import type { FailoverReason } from "../pi-embedded-helpers/types.js";
 import type { MessagingToolSend } from "../pi-embedded-messaging.types.js";
 
 export type EmbeddedPiAgentMeta = {
@@ -94,6 +95,37 @@ export type ContextManagementTrace = {
 
 export type EmbeddedRunLivenessState = "working" | "paused" | "blocked" | "abandoned";
 
+/**
+ * Machine-readable terminal state produced where the embedded runner still has
+ * structured provider and lifecycle information. HTTP and other transports
+ * must not reconstruct this state from user-visible error text.
+ */
+export type EmbeddedAgentTerminalSignal =
+  | { kind: "success"; stopReason: string }
+  | {
+      kind: "provider_failure";
+      reason: FailoverReason;
+      provider: string;
+      model: string;
+      status?: number;
+      code?: string;
+    }
+  | {
+      kind: "model_termination";
+      reason:
+        | "context_overflow"
+        | "output_length"
+        | "content_filter"
+        | "image_size"
+        | "token_budget"
+        | "planning_only_retries_exhausted"
+        | "reasoning_only_retries_exhausted"
+        | "incomplete_assistant_turn"
+        | "malformed_function_call";
+    }
+  | { kind: "harness_failure"; code: string }
+  | { kind: "unresolved"; code: string };
+
 export type EmbeddedPiRunMeta = {
   durationMs: number;
   agentMeta?: EmbeddedPiAgentMeta;
@@ -104,6 +136,7 @@ export type EmbeddedPiRunMeta = {
   finalAssistantRawText?: string;
   replayInvalid?: boolean;
   livenessState?: EmbeddedRunLivenessState;
+  terminal?: EmbeddedAgentTerminalSignal;
   error?: {
     kind:
       | "context_overflow"

@@ -21,6 +21,7 @@ import {
   type WritableTransportStream,
 } from "openclaw/plugin-sdk/provider-transport-runtime";
 import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/text-runtime";
+import { multiverseModelPolicy } from "./multiverse-model-policy.js";
 import { parseGeminiAuth } from "./gemini-auth.js";
 import { normalizeGoogleApiBaseUrl } from "./provider-policy.js";
 import {
@@ -72,6 +73,7 @@ type GoogleTransportContentBlock =
   | {
       type: "toolCall";
       id: string;
+      providerCallId?: string;
       name: string;
       arguments: Record<string, unknown>;
       thoughtSignature?: string;
@@ -123,10 +125,39 @@ type GoogleSseChunk = {
   };
 };
 
-let toolCallCounter = 0;
-
 function requiresToolCallId(modelId: string): boolean {
-  return modelId.startsWith("claude-") || modelId.startsWith("gpt-oss-");
+  const geminiMajorVersion =
+    normalizeLowercaseStringOrEmpty(modelId).match(/^gemini(?:-live)?-(\d+)/)?.[1];
+  return (
+    modelId.startsWith("claude-") ||
+    modelId.startsWith("gpt-oss-") ||
+    (geminiMajorVersion !== undefined && Number.parseInt(geminiMajorVersion, 10) >= 3)
+  );
+}
+
+function collectUsedToolCallIds(messages: Context["messages"]): Set<string> {
+  return new Set(
+    messages.flatMap((message) =>
+      message.role === "assistant"
+        ? message.content.filter((block) => block.type === "toolCall").map((block) => block.id)
+        : [],
+    ),
+  );
+}
+
+function assignInternalToolCallId(
+  providerCallId: string | undefined,
+  usedToolCallIds: Set<string>,
+): { id: string; providerCallId?: string } {
+  let id: string;
+  do {
+    id = `multiverse_call_${crypto.randomUUID()}`;
+  } while (usedToolCallIds.has(id));
+  usedToolCallIds.add(id);
+  return {
+    id,
+    ...(providerCallId ? { providerCallId } : {}),
+  };
 }
 
 function supportsMultimodalFunctionResponse(modelId: string): boolean {
@@ -163,6 +194,9 @@ function mapToolChoice(
       return { mode: "AUTO" };
   }
 }
+
+// Matched verbatim by the embedded runner (pi-embedded-runner/run.ts).
+export const GOOGLE_MALFORMED_FUNCTION_CALL_ERROR = "Google finish reason MALFORMED_FUNCTION_CALL";
 
 function mapStopReasonString(reason: string): "stop" | "length" | "error" {
   switch (reason) {
@@ -212,6 +246,12 @@ function resolveExplicitThinkingLevel(
 }
 
 function getDisabledThinkingConfig(modelId: string): Record<string, unknown> | undefined {
+  // No thinking requested for a registered thinking-level model: send no
+  // thinking configuration, never the ladder's floor or a zero budget.
+  const policy = multiverseModelPolicy(modelId);
+  if (policy?.provider === "google" && policy.thinkingEfforts) {
+    return undefined;
+  }
   const thinkingLevel = resolveGoogleGemini3ThinkingLevel({ modelId, thinkingLevel: "off" });
   if (thinkingLevel) {
     return { thinkingLevel };
@@ -290,6 +330,7 @@ function normalizeGoogleThinkingConfig(
 
 function convertGoogleMessages(model: GoogleTransportModel, context: Context) {
   const contents: Array<Record<string, unknown>> = [];
+  const providerCallIdsByInternalId = new Map<string, string>();
   const transformedMessages = transformTransportMessages(context.messages, model, (id) =>
     requiresToolCallId(model.id) ? normalizeToolCallId(id) : id,
   );
@@ -321,7 +362,8 @@ function convertGoogleMessages(model: GoogleTransportModel, context: Context) {
     }
 
     if (msg.role === "assistant") {
-      const isSameProviderAndModel = msg.provider === model.provider && msg.model === model.id;
+      const isSameProviderAndModel =
+        msg.provider === model.provider && msg.api === model.api && msg.model === model.id;
       const parts: Array<Record<string, unknown>> = [];
       for (const block of msg.content) {
         if (block.type === "text") {
@@ -352,11 +394,14 @@ function convertGoogleMessages(model: GoogleTransportModel, context: Context) {
           continue;
         }
         if (block.type === "toolCall") {
+          const replayCallId =
+            isSameProviderAndModel && block.providerCallId ? block.providerCallId : block.id;
+          providerCallIdsByInternalId.set(block.id, replayCallId);
           parts.push({
             functionCall: {
               name: block.name,
               args: coerceTransportToolCallArguments(block.arguments),
-              ...(requiresToolCallId(model.id) ? { id: block.id } : {}),
+              ...(requiresToolCallId(model.id) ? { id: replayCallId } : {}),
             },
             ...(isSameProviderAndModel && block.thoughtSignature
               ? { thoughtSignature: block.thoughtSignature }
@@ -402,7 +447,11 @@ function convertGoogleMessages(model: GoogleTransportModel, context: Context) {
           ...(supportsMultimodalFunctionResponse(model.id) && imageParts.length > 0
             ? { parts: imageParts }
             : {}),
-          ...(requiresToolCallId(model.id) ? { id: msg.toolCallId } : {}),
+          ...(requiresToolCallId(model.id)
+            ? {
+                id: providerCallIdsByInternalId.get(msg.toolCallId) ?? msg.toolCallId,
+              }
+            : {}),
         },
       };
       const last = contents[contents.length - 1];
@@ -444,7 +493,12 @@ export function buildGoogleGenerativeAiParams(
   options?: GoogleTransportOptions,
 ): GoogleGenerateContentRequest {
   const generationConfig: Record<string, unknown> = {};
-  if (typeof options?.temperature === "number") {
+  // Models that reject sampling controls are described by the generated
+  // MultiVerse policy, never by an id list here.
+  if (
+    multiverseModelPolicy(model.id)?.supportsSampling !== false &&
+    typeof options?.temperature === "number"
+  ) {
     generationConfig.temperature = options.temperature;
   }
   if (typeof options?.maxTokens === "number") {
@@ -616,6 +670,7 @@ export function createGoogleGenerativeAiTransportStreamFn(): StreamFn {
         stopReason: "stop",
         timestamp: Date.now(),
       };
+      const usedToolCallIds = collectUsedToolCallIds(context.messages);
       try {
         const apiKey = options?.apiKey ?? getEnvApiKey(model.provider) ?? undefined;
         const guardedFetch = buildGuardedModelFetch(model);
@@ -636,6 +691,7 @@ export function createGoogleGenerativeAiTransportStreamFn(): StreamFn {
         }
         stream.push({ type: "start", partial: output as never });
         let currentBlockIndex = -1;
+        let malformedFunctionCall = false;
         for await (const chunk of parseGoogleSseChunks(response, options?.signal)) {
           output.responseId ||= chunk.responseId;
           updateUsage(output, model, chunk);
@@ -705,16 +761,10 @@ export function createGoogleGenerativeAiTransportStreamFn(): StreamFn {
                   currentBlockIndex = -1;
                 }
                 const providedId = part.functionCall.id;
-                const isDuplicate = output.content.some(
-                  (block) => block.type === "toolCall" && block.id === providedId,
-                );
-                const toolCallId =
-                  providedId && !isDuplicate
-                    ? providedId
-                    : `${part.functionCall.name || "tool"}_${Date.now()}_${++toolCallCounter}`;
+                const assignedId = assignInternalToolCallId(providedId, usedToolCallIds);
                 const toolCall: GoogleTransportContentBlock = {
                   type: "toolCall",
-                  id: toolCallId,
+                  ...assignedId,
                   name: part.functionCall.name || "",
                   arguments: part.functionCall.args ?? {},
                   thoughtSignature: part.thoughtSignature,
@@ -743,6 +793,7 @@ export function createGoogleGenerativeAiTransportStreamFn(): StreamFn {
           }
           if (typeof candidate?.finishReason === "string") {
             output.stopReason = mapStopReasonString(candidate.finishReason);
+            malformedFunctionCall = candidate.finishReason === "MALFORMED_FUNCTION_CALL";
             if (output.content.some((block) => block.type === "toolCall")) {
               output.stopReason = "toolUse";
             }
@@ -750,6 +801,11 @@ export function createGoogleGenerativeAiTransportStreamFn(): StreamFn {
         }
         if (currentBlockIndex >= 0) {
           pushTextBlockEnd(stream, output, currentBlockIndex);
+        }
+        // MultiVerse: name Gemini's invalid generated function call instead of
+        // the generic unknown error, so the runner scores it as a model failure.
+        if (malformedFunctionCall && output.stopReason === "error" && !options?.signal?.aborted) {
+          throw new Error(GOOGLE_MALFORMED_FUNCTION_CALL_ERROR);
         }
         finalizeTransportStream({ stream, output, signal: options?.signal });
       } catch (error) {

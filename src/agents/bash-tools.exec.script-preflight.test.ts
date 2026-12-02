@@ -1,7 +1,7 @@
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { __setFsSafeTestHooksForTest } from "../infra/fs-safe.js";
 import { withTempDir } from "../test-utils/temp-dir.js";
 import { __testing, createExecTool } from "./bash-tools.exec.js";
@@ -16,6 +16,7 @@ const createPreflightTool = () =>
 
 afterEach(() => {
   __setFsSafeTestHooksForTest();
+  vi.unstubAllEnvs();
 });
 
 async function expectSymlinkSwapDuringPreflightToAvoidErrors(params: {
@@ -76,6 +77,42 @@ describeNonWin("exec script preflight", () => {
           workdir: tmp,
         }),
       ).rejects.toThrow(/exec preflight: detected likely shell variable injection \(\$DM_JSON\)/);
+    });
+  });
+
+  it("uses interpreter-neutral script diagnostics in forced-sandbox mode", async () => {
+    vi.stubEnv("OPENCLAW_EXEC_FORCE_SANDBOX", "1");
+
+    await withTempDir("openclaw-exec-preflight-forced-", async (tmp) => {
+      await fs.writeFile(path.join(tmp, "bad.py"), "payload = $DM_JSON", "utf-8");
+
+      let message = "";
+      try {
+        await validateExecScriptPreflight({ command: "python bad.py", workdir: tmp });
+      } catch (error) {
+        message = String(error);
+      }
+
+      expect(message).toContain("likely shell variable injection");
+      expect(message).not.toMatch(/\b(?:python|node(?:\.js)?)\b/iu);
+    });
+  });
+
+  it("uses interpreter-neutral shell-syntax diagnostics in forced-sandbox mode", async () => {
+    vi.stubEnv("OPENCLAW_EXEC_FORCE_SANDBOX", "1");
+
+    await withTempDir("openclaw-exec-preflight-forced-", async (tmp) => {
+      await fs.writeFile(path.join(tmp, "bad.js"), 'NODE "/tmp/hot.json"', "utf-8");
+
+      let message = "";
+      try {
+        await validateExecScriptPreflight({ command: "node bad.js", workdir: tmp });
+      } catch (error) {
+        message = String(error);
+      }
+
+      expect(message).toContain("script starts with shell syntax");
+      expect(message).not.toMatch(/\b(?:python|node(?:\.js)?)\b/iu);
     });
   });
 
@@ -461,6 +498,34 @@ describeNonWin("exec script preflight", () => {
         workdir: process.cwd(),
       }),
     ).rejects.toThrow(/exec preflight: complex interpreter invocation detected/);
+  });
+
+  it("does not recommend unavailable interpreters in forced-sandbox mode", async () => {
+    vi.stubEnv("OPENCLAW_EXEC_FORCE_SANDBOX", "1");
+
+    let message = "";
+    try {
+      await validateExecScriptPreflight({
+        command: "python <(cat bad.py)",
+        workdir: process.cwd(),
+      });
+    } catch (error) {
+      message = String(error);
+    }
+
+    expect(message).toContain("complex interpreter invocation detected");
+    expect(message).not.toMatch(/\b(?:python|node(?:\.js)?)\b/iu);
+  });
+
+  it("preserves interpreter guidance outside forced-sandbox mode", async () => {
+    vi.stubEnv("OPENCLAW_EXEC_FORCE_SANDBOX", "0");
+
+    await expect(
+      validateExecScriptPreflight({
+        command: "python <(cat bad.py)",
+        workdir: process.cwd(),
+      }),
+    ).rejects.toThrow("Use a direct `python <file>.py` or `node <file>.js` command.");
   });
 
   const passCases = [

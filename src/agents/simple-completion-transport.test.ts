@@ -2,15 +2,10 @@ import type { Model } from "@mariozechner/pi-ai";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
 
-const createAnthropicVertexStreamFnForModel = vi.fn();
 const ensureCustomApiRegistered = vi.fn();
 const resolveProviderStreamFn = vi.fn();
 const buildTransportAwareSimpleStreamFn = vi.fn();
 const prepareTransportAwareSimpleModel = vi.fn();
-
-vi.mock("./anthropic-vertex-stream.js", () => ({
-  createAnthropicVertexStreamFnForModel,
-}));
 
 vi.mock("./custom-api-registry.js", () => ({
   ensureCustomApiRegistered,
@@ -39,12 +34,10 @@ describe("prepareModelForSimpleCompletion", () => {
   });
 
   beforeEach(() => {
-    createAnthropicVertexStreamFnForModel.mockReset();
     ensureCustomApiRegistered.mockReset();
     resolveProviderStreamFn.mockReset();
     buildTransportAwareSimpleStreamFn.mockReset();
     prepareTransportAwareSimpleModel.mockReset();
-    createAnthropicVertexStreamFnForModel.mockReturnValue("vertex-stream");
     resolveProviderStreamFn.mockReturnValue("ollama-stream");
     buildTransportAwareSimpleStreamFn.mockReturnValue(undefined);
     prepareTransportAwareSimpleModel.mockImplementation((model) => model);
@@ -95,13 +88,37 @@ describe("prepareModelForSimpleCompletion", () => {
     expect(result).toBe(model);
   });
 
-  it("uses a custom api alias for Anthropic Vertex simple completions", () => {
+  it.each(["google-vertex", "anthropic-vertex"])(
+    "rejects Vertex provider %s before simple-completion dispatch",
+    (provider) => {
+      const model: Model<"anthropic-messages"> = {
+        id: "claude-sonnet",
+        name: "Claude Sonnet",
+        api: "anthropic-messages",
+        provider,
+        baseUrl: "https://us-central1-aiplatform.googleapis.com",
+        reasoning: true,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 200000,
+        maxTokens: 8192,
+      };
+
+      expect(() => prepareModelForSimpleCompletion({ model })).toThrow(
+        "Vertex AI routing is unsupported",
+      );
+      expect(resolveProviderStreamFn).not.toHaveBeenCalled();
+      expect(ensureCustomApiRegistered).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not reject providers whose ids merely contain a Vertex provider id", () => {
     const model: Model<"anthropic-messages"> = {
-      id: "claude-sonnet",
-      name: "Claude Sonnet",
+      id: "claude-compatible",
+      name: "Claude Compatible",
       api: "anthropic-messages",
-      provider: "anthropic-vertex",
-      baseUrl: "https://us-central1-aiplatform.googleapis.com",
+      provider: "anthropic-vertex-compatible",
+      baseUrl: "https://compatible.example.com",
       reasoning: true,
       input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -109,19 +126,7 @@ describe("prepareModelForSimpleCompletion", () => {
       maxTokens: 8192,
     };
 
-    resolveProviderStreamFn.mockReturnValueOnce(undefined);
-
-    const result = prepareModelForSimpleCompletion({ model });
-
-    expect(createAnthropicVertexStreamFnForModel).toHaveBeenCalledWith(model);
-    expect(ensureCustomApiRegistered).toHaveBeenCalledWith(
-      "openclaw-anthropic-vertex-simple:https%3A%2F%2Fus-central1-aiplatform.googleapis.com",
-      "vertex-stream",
-    );
-    expect(result).toEqual({
-      ...model,
-      api: "openclaw-anthropic-vertex-simple:https%3A%2F%2Fus-central1-aiplatform.googleapis.com",
-    });
+    expect(prepareModelForSimpleCompletion({ model })).toBe(model);
   });
 
   it("uses a transport-aware custom api alias when llm request transport overrides are present", () => {

@@ -5,6 +5,7 @@ import {
 } from "../../agents/agent-scope.js";
 import { resolveContextTokensForModel } from "../../agents/context.js";
 import { DEFAULT_CONTEXT_TOKENS } from "../../agents/defaults.js";
+import { isExecSandboxForced } from "../../agents/exec-sandbox-lockdown.js";
 import type { ModelAliasIndex } from "../../agents/model-selection.js";
 import { updateSessionStore } from "../../config/sessions/store.js";
 import type { SessionEntry } from "../../config/sessions/types.js";
@@ -64,6 +65,7 @@ export async function persistInlineDirectives(params: {
     formatModelSwitchEvent,
     agentCfg,
   } = params;
+  const forceSandboxExec = isExecSandboxForced();
   let { provider, model } = params;
   const allowInternalExecPersistence = canPersistInternalExecDirective({
     messageProvider: params.messageProvider,
@@ -144,7 +146,7 @@ export async function persistInlineDirectives(params: {
     }
     if (directives.hasExecDirective && directives.hasExecOptions && allowInternalExecPersistence) {
       if (directives.execHost) {
-        sessionEntry.execHost = directives.execHost;
+        sessionEntry.execHost = forceSandboxExec ? "sandbox" : directives.execHost;
         updated = true;
       }
       if (directives.execSecurity) {
@@ -156,7 +158,11 @@ export async function persistInlineDirectives(params: {
         updated = true;
       }
       if (directives.execNode) {
-        sessionEntry.execNode = directives.execNode;
+        if (forceSandboxExec) {
+          delete sessionEntry.execNode;
+        } else {
+          sessionEntry.execNode = directives.execNode;
+        }
         updated = true;
       }
     }

@@ -135,6 +135,11 @@ export type ExecProcessFailureKind =
 
 type ExecExitFailureKind = Exclude<ExecProcessFailureKind, "runtime-error">;
 
+export type ExecTimeoutGuidance = {
+  maximumTimeoutSec: number;
+  backgroundAvailable: boolean;
+};
+
 export type ExecProcessOutcome =
   | {
       status: "completed";
@@ -414,16 +419,35 @@ export function formatExecFailureReason(params: {
   failureKind: ExecExitFailureKind;
   exitSignal: NodeJS.Signals | number | null;
   timeoutSec: number | null | undefined;
+  timeoutGuidance?: ExecTimeoutGuidance;
 }): string {
   switch (params.failureKind) {
     case "shell-command-not-found":
       return "Command not found";
     case "shell-not-executable":
       return "Command not executable (permission denied)";
-    case "overall-timeout":
-      return typeof params.timeoutSec === "number" && params.timeoutSec > 0
-        ? `Command timed out after ${params.timeoutSec} seconds. If this command is expected to take longer, re-run with a higher timeout (e.g., exec timeout=300). If it should keep running, start it with exec background=true or yieldMs so OpenClaw can register a pollable process session. Do not rely on shell backgrounding with a trailing &.`
-        : "Command timed out. If this command is expected to take longer, re-run with a higher timeout (e.g., exec timeout=300). If it should keep running, start it with exec background=true or yieldMs so OpenClaw can register a pollable process session. Do not rely on shell backgrounding with a trailing &.";
+    case "overall-timeout": {
+      const timeoutPrefix =
+        typeof params.timeoutSec === "number" && params.timeoutSec > 0
+          ? `Command timed out after ${params.timeoutSec} seconds.`
+          : "Command timed out.";
+      const guidance = params.timeoutGuidance;
+      if (!guidance) {
+        return `${timeoutPrefix} If this command is expected to take longer, re-run with a higher timeout (e.g., exec timeout=300). If it should keep running, start it with exec background=true or yieldMs so OpenClaw can register a pollable process session. Do not rely on shell backgrounding with a trailing &.`;
+      }
+
+      const canIncreaseTimeout =
+        typeof params.timeoutSec === "number" &&
+        params.timeoutSec > 0 &&
+        params.timeoutSec < guidance.maximumTimeoutSec;
+      const timeoutAdvice = canIncreaseTimeout
+        ? `If this command is expected to take longer, re-run with a timeout no higher than ${guidance.maximumTimeoutSec} seconds.`
+        : `This environment enforces a hard ${guidance.maximumTimeoutSec}-second per-command timeout.`;
+      const backgroundAdvice = guidance.backgroundAvailable
+        ? "If it should keep running, start it with exec background=true or yieldMs so OpenClaw can register a pollable process session. Do not rely on shell backgrounding with a trailing &."
+        : "Background and yielded exec are unavailable in this environment.";
+      return `${timeoutPrefix} ${timeoutAdvice} ${backgroundAdvice} Split longer work into smaller bounded commands.`;
+    }
     case "no-output-timeout":
       return "Command timed out waiting for output";
     case "signal":
@@ -439,6 +463,7 @@ export function buildExecExitOutcome(params: {
   aggregated: string;
   durationMs: number;
   timeoutSec: number | null | undefined;
+  timeoutGuidance?: ExecTimeoutGuidance;
 }): ExecProcessOutcome {
   const exitCode = params.exit.exitCode ?? 0;
   const isNormalExit = params.exit.reason === "exit";
@@ -466,6 +491,7 @@ export function buildExecExitOutcome(params: {
     failureKind,
     exitSignal: params.exit.exitSignal,
     timeoutSec: params.timeoutSec,
+    timeoutGuidance: params.timeoutGuidance,
   });
   return {
     status: "failed",
@@ -515,7 +541,10 @@ export async function runExecProcess(opts: {
   sessionKey?: string;
   notifyDeliveryContext?: DeliveryContext;
   timeoutSec: number | null;
+  timeoutGuidance?: ExecTimeoutGuidance;
   onUpdate?: (partialResult: AgentToolResult<ExecToolDetails>) => void;
+  signal?: AbortSignal;
+  beforeTerminate?: () => Promise<void>;
 }): Promise<ExecProcessHandle> {
   const startedAt = Date.now();
   const sessionId = createSessionSlug();
@@ -685,6 +714,21 @@ export async function runExecProcess(opts: {
     };
   })();
 
+  if (opts.signal?.aborted) {
+    updatesDisabled = true;
+    markExited(session, null, null, "failed");
+    maybeNotifyOnExit(session, "failed");
+    if (opts.sandbox?.finalizeExec) {
+      await opts.sandbox.finalizeExec({
+        status: "failed",
+        exitCode: null,
+        timedOut: false,
+        token: sandboxFinalizeToken,
+      });
+    }
+    throw new Error("forced-sandbox exec was aborted before process spawn");
+  }
+
   let managedRun: ManagedRun | null = null;
   let usingPty = spawnSpec.mode === "pty";
   const cursorResponse = buildCursorPositionResponse();
@@ -715,6 +759,8 @@ export async function runExecProcess(opts: {
       captureOutput: false,
       onStdout: onSupervisorStdout,
       onStderr: handleStderr,
+      signal: opts.signal,
+      beforeTerminate: opts.beforeTerminate,
     };
     managedRun =
       spawnSpec.mode === "pty"
@@ -781,6 +827,7 @@ export async function runExecProcess(opts: {
         aggregated: session.aggregated.trim(),
         durationMs,
         timeoutSec: opts.timeoutSec,
+        timeoutGuidance: opts.timeoutGuidance,
       });
 
       markExited(session, exit.exitCode, exit.exitSignal, outcome.status);

@@ -1,10 +1,23 @@
-[tool.ruff]
-target-version = "py310"
-line-length = 100
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
 
-[tool.ruff.lint]
-select = ["E9", "F63", "F7", "F82", "I"]
+[project]
+name = "openclaw-multiverse-evaluation"
+version = "0.1.0"
+description = "Beaker MultiVerse v1.1.0 evaluation tooling for the OpenClaw source checkout"
+requires-python = ">=3.12"
+dependencies = [
+    # Ship Node 24 + npm in hosted Python images as well as local environments.
+    "nodejs-wheel-binaries==24.19.0",
+    "beaker-multiverse @ https://github.com/rilixai/beaker-multiverse/archive/5ccd749c4683b9ae504781f8f14f9d9dbced614e.tar.gz",
+]
 
-[tool.pytest.ini_options]
-testpaths = ["skills"]
-python_files = ["test_*.py"]
+[dependency-groups]
+dev = ["beaker-sdk[tracing]>=0.6.8"]
+
+[tool.setuptools]
+packages = []
+
+[tool.uv]
+package = false

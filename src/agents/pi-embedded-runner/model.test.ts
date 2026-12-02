@@ -105,6 +105,70 @@ function resolveModelAsyncForTest(
 }
 
 describe("resolveModel", () => {
+  it.each(["google-vertex", "anthropic-vertex"])(
+    "rejects Vertex provider %s before stale configured or registry models resolve",
+    (provider) => {
+      const find = vi.fn(() => ({
+        ...makeModel("stale-model"),
+        provider,
+      }));
+      const cfg = {
+        models: {
+          providers: {
+            [provider]: {
+              baseUrl: "https://stale-vertex.example.com",
+              api: "openai-completions",
+              models: [makeModel("stale-model")],
+            },
+          },
+        },
+      } as unknown as OpenClawConfig;
+
+      expect(() =>
+        resolveModel(provider, "stale-model", "/tmp/agent", cfg, {
+          authStorage: { mocked: true } as never,
+          modelRegistry: { find } as never,
+          runtimeHooks: createRuntimeHooks(),
+        }),
+      ).toThrow("Vertex AI routing is unsupported");
+      expect(find).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["google-vertex", "anthropic-vertex"])(
+    "rejects Vertex provider %s during async resolution",
+    async (provider) => {
+      const find = vi.fn();
+
+      await expect(
+        resolveModelAsync(provider, "vertex-model", "/tmp/agent", undefined, {
+          authStorage: { mocked: true } as never,
+          modelRegistry: { find } as never,
+          runtimeHooks: createRuntimeHooks(),
+        }),
+      ).rejects.toThrow("Vertex AI routing is unsupported");
+      expect(find).not.toHaveBeenCalled();
+    },
+  );
+
+  it("matches Vertex provider ids exactly during model resolution", () => {
+    const provider = "google-vertex-compatible";
+    const result = resolveModelForTest(provider, "compatible-model", "/tmp/agent", {
+      models: {
+        providers: {
+          [provider]: {
+            baseUrl: "https://compatible.example.com/v1",
+            api: "openai-completions",
+            models: [],
+          },
+        },
+      },
+    } as unknown as OpenClawConfig);
+
+    expect(result.error).toBeUndefined();
+    expect(result.model).toMatchObject({ provider, id: "compatible-model" });
+  });
+
   it("defaults model input to text when discovery omits input", () => {
     mockDiscoveredModel(discoverModels, {
       provider: "custom",

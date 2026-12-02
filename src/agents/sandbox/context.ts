@@ -21,7 +21,7 @@ import { updateRegistry } from "./registry.js";
 import { resolveSandboxRuntimeStatus } from "./runtime-status.js";
 import { resolveSandboxScopeKey, resolveSandboxWorkspaceDir } from "./shared.js";
 import type { SandboxContext, SandboxDockerConfig, SandboxWorkspaceInfo } from "./types.js";
-import { ensureSandboxWorkspace } from "./workspace.js";
+import { ensureSandboxSkillCompatibilityPath, ensureSandboxWorkspace } from "./workspace.js";
 
 async function ensureSandboxWorkspaceLayout(params: {
   cfg: ReturnType<typeof resolveSandboxConfigForAgent>;
@@ -72,6 +72,9 @@ async function ensureSandboxWorkspaceLayout(params: {
       } catch (error) {
         const message = error instanceof Error ? error.message : JSON.stringify(error);
         defaultRuntime.error?.(`Sandbox skill sync failed: ${message}`);
+      }
+      if (cfg.backend === "ssh") {
+        await ensureSandboxSkillCompatibilityPath(sandboxWorkspaceDir);
       }
     }
   } else {

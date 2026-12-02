@@ -1,6 +1,9 @@
 import { FailoverError, resolveFailoverStatus } from "../../failover-error.js";
-import type { EmbeddedRunLivenessState } from "../types.js";
-import type { EmbeddedPiAgentMeta, EmbeddedPiRunResult } from "../types.js";
+import type {
+  EmbeddedPiAgentMeta,
+  EmbeddedPiRunResult,
+  EmbeddedRunLivenessState,
+} from "../types.js";
 import type { RetryLimitFailoverDecision } from "./failover-policy.js";
 
 export function handleRetryLimitExhaustion(params: {
@@ -39,6 +42,7 @@ export function handleRetryLimitExhaustion(params: {
       ...(params.replayInvalid ? { replayInvalid: true } : {}),
       ...(params.livenessState ? { livenessState: params.livenessState } : {}),
       error: { kind: "retry_limit", message: params.message },
+      terminal: { kind: "harness_failure", code: "retry_limit" },
     },
   };
 }

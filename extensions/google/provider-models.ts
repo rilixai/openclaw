@@ -4,6 +4,7 @@ import type {
 } from "openclaw/plugin-sdk/plugin-entry";
 import { cloneFirstTemplateModel } from "openclaw/plugin-sdk/provider-model-shared";
 import { normalizeOptionalLowercaseString } from "openclaw/plugin-sdk/text-runtime";
+import { multiverseModelPolicy } from "./multiverse-model-policy.js";
 
 const GOOGLE_GEMINI_CLI_PROVIDER_ID = "google-gemini-cli";
 const GOOGLE_ANTIGRAVITY_PROVIDER_ID = "google-antigravity";
@@ -13,6 +14,9 @@ const GEMINI_2_5_FLASH_PREFIX = "gemini-2.5-flash";
 const GEMINI_3_1_PRO_PREFIX = "gemini-3.1-pro";
 const GEMINI_3_1_FLASH_LITE_PREFIX = "gemini-3.1-flash-lite";
 const GEMINI_3_1_FLASH_PREFIX = "gemini-3.1-flash";
+// Backported from upstream `main`: gemini-3.5-flash postdates v2026.4.20's
+// static catalog, so route it through the flash forward-compat template.
+const GEMINI_3_5_FLASH_PREFIX = "gemini-3.5-flash";
 const GEMINI_PRO_LATEST_ID = "gemini-pro-latest";
 const GEMINI_FLASH_LATEST_ID = "gemini-flash-latest";
 const GEMINI_FLASH_LITE_LATEST_ID = "gemini-flash-lite-latest";
@@ -150,8 +154,42 @@ export function resolveGoogleGeminiForwardCompatModel(params: {
       antigravityTemplateIds: GEMINI_3_PRO_ANTIGRAVITY_TEMPLATE_IDS,
     };
     if (params.providerId === "google" || params.providerId === GOOGLE_GEMINI_CLI_PROVIDER_ID) {
-      patch = { reasoning: true };
+      // contextWindow: template contracts carry no context limit. Without
+      // one the runtime falls back to DEFAULT_CONTEXT_TOKENS (200k) and
+      // auto-compacts ~5x early. The provider spec gives 1,048,576 input
+      // tokens and 65,536 output tokens.
+      patch = { reasoning: true, contextWindow: 1_048_576, maxTokens: 65_536 };
     }
+  } else if (multiverseModelPolicy(lower)?.gatewayTemplate) {
+    // A model this pinned catalog predates. Its template family and contract
+    // come from the generated MultiVerse policy: without the contract the
+    // runtime falls back to DEFAULT_CONTEXT_TOKENS (200k) and auto-compacts
+    // ~5x early. No model id is named here -- registering the model is the
+    // only edit.
+    const policy = multiverseModelPolicy(lower)!;
+    const templateIds =
+      policy.gatewayTemplate === "pro"
+        ? GEMINI_3_1_PRO_TEMPLATE_IDS
+        : policy.gatewayTemplate === "flash-lite"
+          ? GEMINI_3_1_FLASH_LITE_TEMPLATE_IDS
+          : GEMINI_3_1_FLASH_TEMPLATE_IDS;
+    family = { googleTemplateIds: templateIds, cliTemplateIds: templateIds };
+    patch = {
+      ...(policy.api === undefined
+        ? {}
+        : { api: policy.api as ProviderRuntimeModel["api"] }),
+      ...(policy.baseUrl === undefined ? {} : { baseUrl: policy.baseUrl }),
+      ...(policy.input === undefined
+        ? {}
+        : { input: policy.input as ProviderRuntimeModel["input"] }),
+      ...(policy.contextTokens === undefined
+        ? {}
+        : { contextTokens: policy.contextTokens }),
+      ...(policy.reasoning === undefined ? {} : { reasoning: policy.reasoning }),
+      ...(policy.contextWindow === undefined ? {} : { contextWindow: policy.contextWindow }),
+      ...(policy.maxTokens === undefined ? {} : { maxTokens: policy.maxTokens }),
+      ...(policy.cost === undefined ? {} : { cost: policy.cost }),
+    };
   } else if (
     lower.startsWith(GEMINI_3_1_FLASH_LITE_PREFIX) ||
     lower === GEMINI_FLASH_LITE_LATEST_ID
@@ -161,12 +199,20 @@ export function resolveGoogleGeminiForwardCompatModel(params: {
       cliTemplateIds: GEMINI_3_1_FLASH_LITE_TEMPLATE_IDS,
       antigravityTemplateIds: GEMINI_3_FLASH_ANTIGRAVITY_TEMPLATE_IDS,
     };
-  } else if (lower.startsWith(GEMINI_3_1_FLASH_PREFIX) || lower === GEMINI_FLASH_LATEST_ID) {
+  } else if (
+    lower.startsWith(GEMINI_3_1_FLASH_PREFIX) ||
+    lower.startsWith(GEMINI_3_5_FLASH_PREFIX) ||
+    lower === GEMINI_FLASH_LATEST_ID
+  ) {
     family = {
       googleTemplateIds: GEMINI_3_1_FLASH_TEMPLATE_IDS,
       cliTemplateIds: GEMINI_3_1_FLASH_TEMPLATE_IDS,
       antigravityTemplateIds: GEMINI_3_FLASH_ANTIGRAVITY_TEMPLATE_IDS,
     };
+    // Faithful context caps mirrored from upstream main's provider-catalog
+    // (see the 3.1-pro branch note; DEFAULT_CONTEXT_TOKENS fallback caused
+    // premature compaction). main: 1,048,576 in / 65,536 out.
+    patch = { contextWindow: 1_048_576, maxTokens: 65_536 };
   } else if (lower.startsWith(GEMMA_PREFIX)) {
     family = {
       googleTemplateIds: GEMMA_TEMPLATE_IDS,

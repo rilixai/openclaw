@@ -1,80 +1,27 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { registerSingleProviderPlugin } from "../../test/helpers/plugins/plugin-registration.js";
+import { registerProviderPlugin } from "../../test/helpers/plugins/provider-registration.js";
 import anthropicVertexPlugin from "./index.js";
 
-describe("anthropic-vertex provider plugin", () => {
-  it("resolves the ADC marker through the provider hook", async () => {
-    const provider = await registerSingleProviderPlugin(anthropicVertexPlugin);
+describe("anthropic-vertex placeholder plugin", () => {
+  it("is neither a provider, enabled by default, nor provider-discoverable", () => {
+    const manifest = JSON.parse(
+      readFileSync(new URL("./openclaw.plugin.json", import.meta.url), "utf8"),
+    ) as Record<string, unknown>;
 
-    expect(
-      provider.resolveConfigApiKey?.({
-        provider: "anthropic-vertex",
-        env: {
-          ANTHROPIC_VERTEX_USE_GCP_METADATA: "true",
-        } as NodeJS.ProcessEnv,
-      } as never),
-    ).toBe("gcp-vertex-credentials");
+    expect(manifest.enabledByDefault).toBe(false);
+    expect(manifest).not.toHaveProperty("providers");
+    expect(manifest).not.toHaveProperty("providerDiscoveryEntry");
+    expect(manifest).not.toHaveProperty("nonSecretAuthMarkers");
   });
 
-  it("merges the implicit Vertex catalog into explicit provider overrides", async () => {
-    const provider = await registerSingleProviderPlugin(anthropicVertexPlugin);
-
-    const result = await provider.catalog?.run({
-      config: {
-        models: {
-          providers: {
-            "anthropic-vertex": {
-              baseUrl: "https://europe-west4-aiplatform.googleapis.com",
-              headers: { "x-test-header": "1" },
-            },
-          },
-        },
-      },
-      env: {
-        ANTHROPIC_VERTEX_USE_GCP_METADATA: "true",
-        GOOGLE_CLOUD_LOCATION: "us-east5",
-      } as NodeJS.ProcessEnv,
-      resolveProviderApiKey: () => ({ apiKey: undefined }),
-      resolveProviderAuth: () => ({
-        apiKey: undefined,
-        discoveryApiKey: undefined,
-        mode: "none",
-        source: "none",
-      }),
-    } as never);
-
-    expect(result).toEqual({
-      provider: {
-        api: "anthropic-messages",
-        apiKey: "gcp-vertex-credentials",
-        baseUrl: "https://europe-west4-aiplatform.googleapis.com",
-        headers: { "x-test-header": "1" },
-        models: [
-          expect.objectContaining({ id: "claude-opus-4-6" }),
-          expect.objectContaining({ id: "claude-sonnet-4-6" }),
-        ],
-      },
+  it("registers no provider surface", async () => {
+    const registered = await registerProviderPlugin({
+      plugin: anthropicVertexPlugin,
+      id: "anthropic-vertex",
+      name: "Anthropic Vertex Placeholder",
     });
-  });
 
-  it("owns Anthropic-style replay policy", async () => {
-    const provider = await registerSingleProviderPlugin(anthropicVertexPlugin);
-
-    expect(
-      provider.buildReplayPolicy?.({
-        provider: "anthropic-vertex",
-        modelApi: "anthropic-messages",
-        modelId: "claude-sonnet-4-6",
-      } as never),
-    ).toEqual({
-      sanitizeMode: "full",
-      sanitizeToolCallIds: true,
-      toolCallIdMode: "strict",
-      preserveNativeAnthropicToolUseIds: true,
-      preserveSignatures: true,
-      repairToolUseResultPairing: true,
-      validateAnthropicTurns: true,
-      allowSyntheticToolResults: true,
-    });
+    expect(registered.providers).toEqual([]);
   });
 });

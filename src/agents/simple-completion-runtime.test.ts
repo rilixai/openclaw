@@ -1,11 +1,17 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const hoisted = vi.hoisted(() => ({
+  completeMock: vi.fn(),
   resolveModelMock: vi.fn(),
   getApiKeyForModelMock: vi.fn(),
   applyLocalNoAuthHeaderOverrideMock: vi.fn(),
   setRuntimeApiKeyMock: vi.fn(),
   resolveCopilotApiTokenMock: vi.fn(),
+}));
+
+vi.mock("@mariozechner/pi-ai", async () => ({
+  ...(await vi.importActual<typeof import("@mariozechner/pi-ai")>("@mariozechner/pi-ai")),
+  complete: hoisted.completeMock,
 }));
 
 vi.mock("./pi-embedded-runner/model.js", () => ({
@@ -22,12 +28,15 @@ vi.mock("./github-copilot-token.js", () => ({
 }));
 
 let prepareSimpleCompletionModel: typeof import("./simple-completion-runtime.js").prepareSimpleCompletionModel;
+let completeWithPreparedSimpleCompletionModel: typeof import("./simple-completion-runtime.js").completeWithPreparedSimpleCompletionModel;
 
 beforeAll(async () => {
-  ({ prepareSimpleCompletionModel } = await import("./simple-completion-runtime.js"));
+  ({ prepareSimpleCompletionModel, completeWithPreparedSimpleCompletionModel } =
+    await import("./simple-completion-runtime.js"));
 });
 
 beforeEach(() => {
+  hoisted.completeMock.mockReset();
   hoisted.resolveModelMock.mockReset();
   hoisted.getApiKeyForModelMock.mockReset();
   hoisted.applyLocalNoAuthHeaderOverrideMock.mockReset();
@@ -338,6 +347,55 @@ describe("prepareSimpleCompletionModel", () => {
           headers: expect.objectContaining({ Authorization: null }),
         }),
       }),
+    );
+  });
+});
+
+describe("completeWithPreparedSimpleCompletionModel", () => {
+  function model(provider: string) {
+    return {
+      api: "openai-completions",
+      provider,
+      id: "completion-model",
+      name: "Completion Model",
+      baseUrl: "https://provider.example.com/v1",
+      reasoning: false,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 8192,
+      maxTokens: 4096,
+    } as const;
+  }
+
+  it.each(["google-vertex", "anthropic-vertex"])(
+    "rejects Vertex provider %s before direct completion dispatch",
+    async (provider) => {
+      await expect(
+        completeWithPreparedSimpleCompletionModel({
+          model: model(provider),
+          auth: { apiKey: "test-key" } as never,
+          context: { messages: [] },
+        }),
+      ).rejects.toThrow("Vertex AI routing is unsupported");
+      expect(hoisted.completeMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("matches Vertex provider ids exactly", async () => {
+    const compatibleModel = model("anthropic-vertex-compatible");
+    hoisted.completeMock.mockResolvedValueOnce("compatible-result");
+
+    await expect(
+      completeWithPreparedSimpleCompletionModel({
+        model: compatibleModel,
+        auth: { apiKey: "test-key" } as never,
+        context: { messages: [] },
+      }),
+    ).resolves.toBe("compatible-result");
+    expect(hoisted.completeMock).toHaveBeenCalledWith(
+      compatibleModel,
+      { messages: [] },
+      { apiKey: "test-key" },
     );
   });
 });

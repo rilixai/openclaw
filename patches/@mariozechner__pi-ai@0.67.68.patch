@@ -1,0 +1,208 @@
+diff --git a/dist/providers/anthropic.js b/dist/providers/anthropic.js
+index b58328a..2b13a59 100644
+--- a/dist/providers/anthropic.js
++++ b/dist/providers/anthropic.js
+@@ -165,6 +165,7 @@ export const streamAnthropic = (model, context, options) => {
+             await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
+             stream.push({ type: "start", partial: output });
+             const blocks = output.content;
++            let providerStopReason;
+             for await (const event of anthropicStream) {
+                 if (event.type === "message_start") {
+                     output.responseId = event.message.id;
+@@ -312,6 +313,7 @@ export const streamAnthropic = (model, context, options) => {
+                 }
+                 else if (event.type === "message_delta") {
+                     if (event.delta.stop_reason) {
++                        providerStopReason = event.delta.stop_reason;
+                         output.stopReason = mapStopReason(event.delta.stop_reason);
+                     }
+                     // Only update usage fields if present (not null).
+@@ -338,7 +340,15 @@ export const streamAnthropic = (model, context, options) => {
+                 throw new Error("Request was aborted");
+             }
+             if (output.stopReason === "aborted" || output.stopReason === "error") {
++                // Anthropic uses terminal stop reasons for provider safety
++                // decisions. Keep them as native terminal stop reasons instead
++                // of collapsing them into an untyped stream error.
++                if (providerStopReason === "refusal" || providerStopReason === "sensitive") {
++                    output.stopReason = providerStopReason;
++                }
++                else {
+                 throw new Error("An unknown error occurred");
++                }
+             }
+             stream.push({ type: "done", reason: output.stopReason, message: output });
+             stream.end();
+@@ -362,12 +372,32 @@ export const streamAnthropic = (model, context, options) => {
+  */
+ function supportsAdaptiveThinking(modelId) {
+     // Adaptive-thinking model IDs (with or without date suffix)
++    // MultiVerse: families that require thinking.type "adaptive" (+
++    // output_config.effort) and reject "enabled"/"disabled" are described by the
++    // generated model policy, handed to the gateway as MULTIVERSE_MODEL_POLICY.
++    // Without this they fall through to budget-based thinking and Anthropic 400s.
++    // This bundle is vendored compiled JS and cannot import the plugin SDK, so it
++    // reads the same policy directly. The literals below stay as the offline
++    // fallback, so behavior is unchanged when no policy is supplied.
++    try {
++        const mvPolicy = JSON.parse(process.env.MULTIVERSE_MODEL_POLICY || "{}");
++        const mvEntry = mvPolicy && mvPolicy.models
++            ? mvPolicy.models[String(modelId || "").toLowerCase().split("/").pop()]
++            : undefined;
++        if (mvEntry && (mvEntry.adaptiveThinking === "supported" || mvEntry.adaptiveThinking === "required")) {
++            return true;
++        }
++    }
++    catch (_mvError) { }
+     return (modelId.includes("opus-4-6") ||
+         modelId.includes("opus-4.6") ||
+         modelId.includes("opus-4-7") ||
+         modelId.includes("opus-4.7") ||
+         modelId.includes("sonnet-4-6") ||
+-        modelId.includes("sonnet-4.6"));
++        modelId.includes("sonnet-4.6") ||
++        modelId.includes("sonnet-5") ||
++        modelId.includes("fable-5") ||
++        modelId.includes("mythos-5"));
+ }
+ /**
+  * Map ThinkingLevel to Anthropic effort levels for adaptive thinking.
+diff --git a/dist/providers/openai-completions.js b/dist/providers/openai-completions.js
+index 3c76d76..41f6dc4 100644
+--- a/dist/providers/openai-completions.js
++++ b/dist/providers/openai-completions.js
+@@ -5,6 +5,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream.js";
+ import { headersToRecord } from "../utils/headers.js";
+ import { parseStreamingJson } from "../utils/json-parse.js";
+ import { sanitizeSurrogates } from "../utils/sanitize-unicode.js";
++import { assignInternalToolCallId, collectUsedToolCallIds } from "../utils/tool-call-ids.js";
+ import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.js";
+ import { buildBaseOptions, clampReasoning } from "./simple-options.js";
+ import { transformMessages } from "./transform-messages.js";
+@@ -62,6 +63,7 @@ export const streamOpenAICompletions = (model, context, options) => {
+             let currentBlock = null;
+             const blocks = output.content;
+             const blockIndex = () => blocks.length - 1;
++            const usedToolCallIds = collectUsedToolCallIds(context.messages);
+             const finishCurrentBlock = (block) => {
+                 if (block) {
+                     if (block.type === "text") {
+@@ -85,6 +87,7 @@ export const streamOpenAICompletions = (model, context, options) => {
+                         // Finalize in-place and strip the scratch buffer so replay only
+                         // carries parsed arguments.
+                         delete block.partialArgs;
++                        Object.assign(block, assignInternalToolCallId(block.id, usedToolCallIds));
+                         stream.push({
+                             type: "toolcall_end",
+                             contentIndex: blockIndex(),
+@@ -367,7 +370,7 @@ function buildParams(model, context, options) {
+         params.reasoning_effort = mapReasoningEffort(options.reasoningEffort, compat.reasoningEffortMap);
+     }
+     // OpenRouter provider routing preferences
+-    if (model.baseUrl.includes("openrouter.ai") && model.compat?.openRouterRouting) {
++    if ((model.provider === "openrouter" || model.baseUrl.includes("openrouter.ai")) && model.compat?.openRouterRouting) {
+         params.provider = model.compat.openRouterRouting;
+     }
+     // Vercel AI Gateway provider routing preferences
+@@ -430,6 +433,7 @@ export function convertMessages(model, context, compat) {
+         return id;
+     };
+     const transformedMessages = transformMessages(context.messages, model, (id) => normalizeToolCallId(id));
++    const providerCallIdsByInternalId = new Map();
+     if (context.systemPrompt) {
+         const useDeveloperRole = model.reasoning && compat.supportsDeveloperRole;
+         const role = useDeveloperRole ? "developer" : "system";
+@@ -524,14 +528,23 @@ export function convertMessages(model, context, compat) {
+             }
+             const toolCalls = msg.content.filter((b) => b.type === "toolCall");
+             if (toolCalls.length > 0) {
+-                assistantMsg.tool_calls = toolCalls.map((tc) => ({
+-                    id: tc.id,
+-                    type: "function",
+-                    function: {
+-                        name: tc.name,
+-                        arguments: JSON.stringify(tc.arguments),
+-                    },
+-                }));
++                const isSameProviderAndModel = msg.provider === model.provider &&
++                    msg.api === model.api &&
++                    msg.model === model.id;
++                assistantMsg.tool_calls = toolCalls.map((tc) => {
++                    const replayCallId = isSameProviderAndModel && tc.providerCallId
++                        ? tc.providerCallId
++                        : tc.id;
++                    providerCallIdsByInternalId.set(tc.id, replayCallId);
++                    return {
++                        id: replayCallId,
++                        type: "function",
++                        function: {
++                            name: tc.name,
++                            arguments: JSON.stringify(tc.arguments),
++                        },
++                    };
++                });
+                 const reasoningDetails = toolCalls
+                     .filter((tc) => tc.thoughtSignature)
+                     .map((tc) => {
+@@ -577,7 +590,7 @@ export function convertMessages(model, context, compat) {
+                 const toolResultMsg = {
+                     role: "tool",
+                     content: sanitizeSurrogates(hasText ? textResult : "(see attached image)"),
+-                    tool_call_id: toolMsg.toolCallId,
++                    tool_call_id: providerCallIdsByInternalId.get(toolMsg.toolCallId) ?? toolMsg.toolCallId,
+                 };
+                 if (compat.requiresToolResultName && toolMsg.toolName) {
+                     toolResultMsg.name = toolMsg.toolName;
+@@ -762,4 +775,4 @@ function getCompat(model) {
+         supportsStrictMode: model.compat.supportsStrictMode ?? detected.supportsStrictMode,
+     };
+ }
+-//# sourceMappingURL=openai-completions.js.map
+\ No newline at end of file
++//# sourceMappingURL=openai-completions.js.map
+diff --git a/dist/types.d.ts b/dist/types.d.ts
+index 2ea7e0e..d5b6f3e 100644
+--- a/dist/types.d.ts
++++ b/dist/types.d.ts
+@@ -104,6 +104,8 @@ export interface ImageContent {
+ export interface ToolCall {
+     type: "toolCall";
+     id: string;
++    /** Provider-issued ID retained when `id` is replaced for internal uniqueness. */
++    providerCallId?: string;
+     name: string;
+     arguments: Record<string, any>;
+     thoughtSignature?: string;
+@@ -359,4 +361,4 @@ export interface Model<TApi extends Api> {
+     /** Compatibility overrides for OpenAI-compatible APIs. If not set, auto-detected from baseUrl. */
+     compat?: TApi extends "openai-completions" ? OpenAICompletionsCompat : TApi extends "openai-responses" ? OpenAIResponsesCompat : never;
+ }
+-//# sourceMappingURL=types.d.ts.map
+\ No newline at end of file
++//# sourceMappingURL=types.d.ts.map
+diff --git a/dist/utils/tool-call-ids.js b/dist/utils/tool-call-ids.js
+new file mode 100644
+index 0000000..0be1cea
+--- /dev/null
++++ b/dist/utils/tool-call-ids.js
+@@ -0,0 +1,19 @@
++export function collectUsedToolCallIds(messages) {
++    return new Set(messages.flatMap((message) => message.role === "assistant"
++        ? message.content
++            .filter((block) => block.type === "toolCall")
++            .map((block) => block.id)
++        : []));
++}
++
++export function assignInternalToolCallId(providerCallId, usedToolCallIds) {
++    let id;
++    do {
++        id = `multiverse_call_${crypto.randomUUID()}`;
++    } while (usedToolCallIds.has(id));
++    usedToolCallIds.add(id);
++    return {
++        id,
++        ...(providerCallId ? { providerCallId } : {}),
++    };
++}

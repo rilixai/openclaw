@@ -9,6 +9,7 @@ import {
 } from "../../shared/string-coerce.js";
 import { normalizeModelRef } from "../model-selection.js";
 import { normalizeProviderId } from "../provider-id.js";
+import { rejectVertexProvider } from "../vertex-provider-guard.js";
 import { ToolInputError, readStringArrayParam, readStringParam } from "./common.js";
 import type { ImageModelConfig } from "./image-tool.helpers.js";
 import {
@@ -402,6 +403,7 @@ export function resolveModelFromRegistry(params: {
   modelId: string;
 }): Model<Api> {
   const resolvedRef = normalizeModelRef(params.provider, params.modelId);
+  rejectVertexProvider(resolvedRef.provider);
   const model = params.modelRegistry.find(
     resolvedRef.provider,
     resolvedRef.model,
@@ -409,6 +411,7 @@ export function resolveModelFromRegistry(params: {
   if (!model) {
     throw new Error(`Unknown model: ${resolvedRef.provider}/${resolvedRef.model}`);
   }
+  rejectVertexProvider(model.provider);
   return model;
 }
 

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { SILENT_REPLY_TOKEN } from "../auto-reply/tokens.js";
 import { typedCases } from "../test-utils/typed-cases.js";
 import { buildSubagentSystemPrompt } from "./subagent-system-prompt.js";
@@ -7,6 +7,10 @@ import {
   buildAgentUserPromptPrefix,
   buildRuntimeLine,
 } from "./system-prompt.js";
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 describe("buildAgentSystemPrompt", () => {
   it("formats owner section for plain, hash, and missing owner lists", () => {
@@ -765,6 +769,16 @@ describe("buildAgentSystemPrompt", () => {
     expect(line).toContain("channel=telegram");
     expect(line).toContain("capabilities=inlinebuttons");
     expect(line).toContain("thinking=low");
+  });
+
+  it("omits the Node runtime for forced-sandbox evaluations", () => {
+    vi.stubEnv("OPENCLAW_EXEC_FORCE_SANDBOX", "1");
+    expect(buildRuntimeLine({ node: "v20" })).not.toContain("node=");
+  });
+
+  it("preserves the Node runtime outside forced-sandbox evaluations", () => {
+    vi.stubEnv("OPENCLAW_EXEC_FORCE_SANDBOX", "0");
+    expect(buildRuntimeLine({ node: "v20" })).toContain("node=v20");
   });
 
   it("renders extra system prompt exactly once", () => {

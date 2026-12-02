@@ -58,6 +58,12 @@ import {
   resolveWorkdir,
   truncateMiddle,
 } from "./bash-tools.shared.js";
+import {
+  EXEC_FORCE_SANDBOX_TIMEOUT_CAP_SEC,
+  acquireForcedSandboxLease,
+  capExecTimeoutForForcedSandbox,
+  isExecSandboxForced,
+} from "./exec-sandbox-lockdown.js";
 import { EXEC_TOOL_DISPLAY_SUMMARY } from "./tool-description-presets.js";
 import { type AgentToolWithMeta, failedTextResult, textResult } from "./tools/common.js";
 
@@ -962,8 +968,10 @@ async function validateScriptFileForShellBleed(params: {
       // Fail closed when interpreter-driven script execution is ambiguous; otherwise
       // attackers can route script content through forms our fast parser cannot validate.
       throw new Error(
-        "exec preflight: complex interpreter invocation detected; refusing to run without script preflight validation. " +
-          "Use a direct `python <file>.py` or `node <file>.js` command.",
+        isExecSandboxForced()
+          ? "exec preflight: complex interpreter invocation detected; refusing to run without script preflight validation."
+          : "exec preflight: complex interpreter invocation detected; refusing to run without script preflight validation. " +
+              "Use a direct `python <file>.py` or `node <file>.js` command.",
       );
     }
     return;
@@ -1014,14 +1022,17 @@ async function validateScriptFileForShellBleed(params: {
       const before = content.slice(0, idx);
       const line = before.split("\n").length;
       const token = first[0];
+      const forcedSandbox = isExecSandboxForced();
       throw new Error(
         [
-          `exec preflight: detected likely shell variable injection (${token}) in ${target.kind} script: ${path.basename(
+          `exec preflight: detected likely shell variable injection (${token}) in ${forcedSandbox ? "script" : `${target.kind} script`}: ${path.basename(
             absPath,
           )}:${line}.`,
-          target.kind === "python"
-            ? `In Python, use os.environ.get(${JSON.stringify(token.slice(1))}) instead of raw ${token}.`
-            : `In Node.js, use process.env[${JSON.stringify(token.slice(1))}] instead of raw ${token}.`,
+          forcedSandbox
+            ? `Read ${JSON.stringify(token.slice(1))} from the process environment instead of using raw ${token}.`
+            : target.kind === "python"
+              ? `In Python, use os.environ.get(${JSON.stringify(token.slice(1))}) instead of raw ${token}.`
+              : `In Node.js, use process.env[${JSON.stringify(token.slice(1))}] instead of raw ${token}.`,
           "(If this is inside a string literal on purpose, escape it or restructure the code.)",
         ].join("\n"),
       );
@@ -1035,8 +1046,10 @@ async function validateScriptFileForShellBleed(params: {
         .find((l) => l.length > 0);
       if (firstNonEmpty && /^NODE\b/.test(firstNonEmpty)) {
         throw new Error(
-          `exec preflight: JS file starts with shell syntax (${firstNonEmpty}). ` +
-            `This looks like a shell command, not JavaScript.`,
+          isExecSandboxForced()
+            ? "exec preflight: script starts with shell syntax; refusing to run invalid script content."
+            : `exec preflight: JS file starts with shell syntax (${firstNonEmpty}). ` +
+                `This looks like a shell command, not JavaScript.`,
         );
       }
     }
@@ -1371,7 +1384,7 @@ export function createExecTool(
       return describeExecTool({ agentId, hasCronTool: defaults?.hasCronTool === true });
     },
     parameters: execSchema,
-    execute: async (_toolCallId, args, signal, onUpdate) => {
+    execute: async (toolCallId, args, signal, onUpdate) => {
       const params = args as {
         command: string;
         workdir?: string;
@@ -1391,29 +1404,56 @@ export function createExecTool(
         throw new Error("Provide a command to start.");
       }
 
+      const forceSandbox = isExecSandboxForced();
+
+      // multiverse: headless eval containers have no human to answer approvals, so a
+      // model that volunteers elevated/ask/security in its exec call deadlocks
+      // itself: params.ask wins maxAsk() over the configured "off", and
+      // params.elevated forces "ask" mode (or the elevated-gate throw) even
+      // when tools.elevated is unset. No config key can clamp model-requested
+      // escalation, hence this env gate: drop the self-escalation params and
+      // run the command under the host-configured policy alone.
+      if (process.env.OPENCLAW_EXEC_IGNORE_ESCALATION_PARAMS === "1") {
+        delete params.elevated;
+        delete params.ask;
+        delete params.security;
+      }
+
       const maxOutput = DEFAULT_MAX_OUTPUT;
       const pendingMaxOutput = DEFAULT_PENDING_MAX_OUTPUT;
       const warnings: string[] = [];
       let execCommandOverride: string | undefined;
       const backgroundRequested = params.background === true;
       const yieldRequested = typeof params.yieldMs === "number";
+      if (forceSandbox && backgroundRequested) {
+        throw new Error("background exec is disabled in forced-sandbox mode");
+      }
+      if (forceSandbox && yieldRequested) {
+        warnings.push(
+          "Warning: yielded exec is disabled in forced-sandbox mode; running synchronously.",
+        );
+      }
       if (!allowBackground && (backgroundRequested || yieldRequested)) {
         warnings.push("Warning: background execution is disabled; running synchronously.");
       }
-      const yieldWindow = allowBackground
-        ? backgroundRequested
-          ? 0
-          : clampWithDefault(
-              params.yieldMs ?? defaultBackgroundMs,
-              defaultBackgroundMs,
-              10,
-              120_000,
-            )
-        : null;
+      const yieldWindow = forceSandbox
+        ? null
+        : allowBackground
+          ? backgroundRequested
+            ? 0
+            : clampWithDefault(
+                params.yieldMs ?? defaultBackgroundMs,
+                defaultBackgroundMs,
+                10,
+                120_000,
+              )
+          : null;
       const elevatedDefaults = defaults?.elevated;
-      const elevatedAllowed = Boolean(elevatedDefaults?.enabled && elevatedDefaults.allowed);
-      const elevatedDefaultMode =
-        elevatedDefaults?.defaultLevel === "full"
+      const elevatedAllowed =
+        !forceSandbox && Boolean(elevatedDefaults?.enabled && elevatedDefaults.allowed);
+      const elevatedDefaultMode = forceSandbox
+        ? "off"
+        : elevatedDefaults?.defaultLevel === "full"
           ? "full"
           : elevatedDefaults?.defaultLevel === "ask"
             ? "ask"
@@ -1421,8 +1461,9 @@ export function createExecTool(
               ? "ask"
               : "off";
       const effectiveDefaultMode = elevatedAllowed ? elevatedDefaultMode : "off";
-      const elevatedMode =
-        typeof params.elevated === "boolean"
+      const elevatedMode = forceSandbox
+        ? "off"
+        : typeof params.elevated === "boolean"
           ? params.elevated
             ? elevatedDefaultMode === "full"
               ? "full"
@@ -1470,9 +1511,9 @@ export function createExecTool(
         logInfo(`exec: elevated command ${truncateMiddle(params.command, 120)}`);
       }
       const target = resolveExecTarget({
-        configuredTarget: defaults?.host,
-        requestedTarget: normalizeExecTarget(params.host),
-        elevatedRequested,
+        configuredTarget: forceSandbox ? "sandbox" : defaults?.host,
+        requestedTarget: forceSandbox ? undefined : normalizeExecTarget(params.host),
+        elevatedRequested: forceSandbox ? false : elevatedRequested,
         sandboxAvailable: Boolean(defaults?.sandbox),
       });
       const host: ExecHost = target.effectiveHost;
@@ -1611,8 +1652,8 @@ export function createExecTool(
           workdir,
           env,
           requestedEnv: params.env,
-          requestedNode: params.node?.trim(),
-          boundNode: defaults?.node?.trim(),
+          requestedNode: forceSandbox ? undefined : params.node?.trim(),
+          boundNode: forceSandbox ? undefined : defaults?.node?.trim(),
           sessionKey: defaults?.sessionKey,
           turnSourceChannel: defaults?.messageProvider,
           turnSourceTo: defaults?.currentChannelId,
@@ -1677,9 +1718,10 @@ export function createExecTool(
       const explicitTimeoutSec = typeof params.timeout === "number" ? params.timeout : null;
       const backgroundTimeoutBypass =
         allowBackground && explicitTimeoutSec === null && (backgroundRequested || yieldRequested);
-      const effectiveTimeout = backgroundTimeoutBypass
-        ? null
-        : (explicitTimeoutSec ?? defaultTimeoutSec);
+      const effectiveTimeout = capExecTimeoutForForcedSandbox({
+        timeoutSec: backgroundTimeoutBypass ? null : (explicitTimeoutSec ?? defaultTimeoutSec),
+        forceSandbox,
+      });
       const getWarningText = () => (warnings.length ? `${warnings.join("\n")}\n\n` : "");
       const usePty = params.pty === true && !sandbox;
 
@@ -1689,125 +1731,155 @@ export function createExecTool(
         await validateScriptFileForShellBleed({ command: params.command, workdir });
       }
 
-      const run = await runExecProcess({
-        command: params.command,
-        execCommand: execCommandOverride,
-        workdir,
-        env,
-        sandbox,
-        containerWorkdir,
-        usePty,
-        warnings,
-        maxOutput,
-        pendingMaxOutput,
-        notifyOnExit,
-        notifyOnExitEmptySuccess,
-        scopeKey: defaults?.scopeKey,
-        sessionKey: notifySessionKey,
-        notifyDeliveryContext,
-        timeoutSec: effectiveTimeout,
-        onUpdate,
-      });
-
-      let yielded = false;
-      let yieldTimer: NodeJS.Timeout | null = null;
-
-      // Tool-call abort should not kill backgrounded sessions; timeouts still must.
-      const onAbortSignal = () => {
-        // Immediately suppress onUpdate calls so that any late stdout/stderr
-        // from the still-running process cannot push a rejected Promise into
-        // pi-agent-core's updateEvents after the agent run has ended (#62520).
-        // Intentionally placed *before* the yielded/backgrounded guard: the
-        // agent run is ending regardless, so no consumer exists for further
-        // tool_execution_update events even for backgrounded sessions (which
-        // retrieve output via process poll/log instead of onUpdate callbacks).
-        run.disableUpdates();
-        if (yielded || run.session.backgrounded) {
-          return;
-        }
-        run.kill();
-      };
-
-      if (signal?.aborted) {
-        onAbortSignal();
-      } else if (signal) {
-        signal.addEventListener("abort", onAbortSignal, { once: true });
+      if (forceSandbox && signal?.aborted) {
+        throw new Error("forced-sandbox exec was aborted before start");
       }
 
-      return new Promise<AgentToolResult<ExecToolDetails>>((resolve, reject) => {
-        const resolveRunning = () =>
-          resolve({
-            content: [
-              {
-                type: "text",
-                text: `${getWarningText()}Command still running (session ${run.session.id}, pid ${
-                  run.session.pid ?? "n/a"
-                }). Use process (list/poll/log/write/kill/clear/remove) for follow-up.`,
-              },
-            ],
-            details: {
-              status: "running",
-              sessionId: run.session.id,
-              pid: run.session.pid ?? undefined,
-              startedAt: run.startedAt,
-              cwd: run.session.cwd,
-              tail: run.session.tail,
-            },
-          });
+      const forcedLease = forceSandbox
+        ? await acquireForcedSandboxLease({
+            toolCallId,
+            sessionId: defaults?.sessionKey,
+            signal,
+          })
+        : undefined;
+      if (forcedLease) {
+        Object.assign(env, forcedLease.env);
+      }
 
-        const onYieldNow = () => {
-          if (yieldTimer) {
-            clearTimeout(yieldTimer);
-          }
-          if (yielded) {
+      try {
+        if (forceSandbox && signal?.aborted) {
+          throw new Error("forced-sandbox exec was aborted before spawn");
+        }
+        const run = await runExecProcess({
+          command: params.command,
+          execCommand: execCommandOverride,
+          workdir,
+          env,
+          sandbox,
+          containerWorkdir,
+          usePty,
+          warnings,
+          maxOutput,
+          pendingMaxOutput,
+          notifyOnExit,
+          notifyOnExitEmptySuccess,
+          scopeKey: defaults?.scopeKey,
+          sessionKey: notifySessionKey,
+          notifyDeliveryContext,
+          timeoutSec: effectiveTimeout,
+          timeoutGuidance: forceSandbox
+            ? {
+                maximumTimeoutSec: EXEC_FORCE_SANDBOX_TIMEOUT_CAP_SEC,
+                backgroundAvailable: false,
+              }
+            : undefined,
+          onUpdate,
+          signal: forceSandbox ? signal : undefined,
+          beforeTerminate: forcedLease?.drainBeforeKill,
+        });
+
+        let yielded = false;
+        let yieldTimer: NodeJS.Timeout | null = null;
+
+        // Tool-call abort should not kill backgrounded sessions; timeouts still must.
+        const onAbortSignal = () => {
+          // Immediately suppress onUpdate calls so that any late stdout/stderr
+          // from the still-running process cannot push a rejected Promise into
+          // pi-agent-core's updateEvents after the agent run has ended (#62520).
+          // Intentionally placed *before* the yielded/backgrounded guard: the
+          // agent run is ending regardless, so no consumer exists for further
+          // tool_execution_update events even for backgrounded sessions (which
+          // retrieve output via process poll/log instead of onUpdate callbacks).
+          run.disableUpdates();
+          if (yielded || run.session.backgrounded) {
             return;
           }
-          yielded = true;
-          markBackgrounded(run.session);
-          resolveRunning();
+          run.kill();
         };
 
-        if (allowBackground && yieldWindow !== null) {
-          if (yieldWindow === 0) {
-            onYieldNow();
-          } else {
-            yieldTimer = setTimeout(() => {
-              if (yielded) {
-                return;
-              }
-              yielded = true;
-              markBackgrounded(run.session);
-              resolveRunning();
-            }, yieldWindow);
-          }
+        if (signal?.aborted) {
+          onAbortSignal();
+        } else if (signal) {
+          signal.addEventListener("abort", onAbortSignal, { once: true });
         }
 
-        run.promise
-          .then((outcome) => {
-            if (yieldTimer) {
-              clearTimeout(yieldTimer);
-            }
-            if (yielded || run.session.backgrounded) {
-              return;
-            }
-            resolve(
-              buildExecForegroundResult({
-                outcome,
+        return await new Promise<AgentToolResult<ExecToolDetails>>((resolve, reject) => {
+          const resolveRunning = () =>
+            resolve({
+              content: [
+                {
+                  type: "text",
+                  text: `${getWarningText()}Command still running (session ${run.session.id}, pid ${
+                    run.session.pid ?? "n/a"
+                  }). Use process (list/poll/log/write/kill/clear/remove) for follow-up.`,
+                },
+              ],
+              details: {
+                status: "running",
+                sessionId: run.session.id,
+                pid: run.session.pid ?? undefined,
+                startedAt: run.startedAt,
                 cwd: run.session.cwd,
-                warningText: getWarningText(),
-              }),
-            );
-          })
-          .catch((err) => {
+                tail: run.session.tail,
+              },
+            });
+
+          const onYieldNow = () => {
             if (yieldTimer) {
               clearTimeout(yieldTimer);
             }
-            if (yielded || run.session.backgrounded) {
+            if (yielded) {
               return;
             }
-            reject(err as Error);
-          });
-      });
+            yielded = true;
+            markBackgrounded(run.session);
+            resolveRunning();
+          };
+
+          if (allowBackground && yieldWindow !== null) {
+            if (yieldWindow === 0) {
+              onYieldNow();
+            } else {
+              yieldTimer = setTimeout(() => {
+                if (yielded) {
+                  return;
+                }
+                yielded = true;
+                markBackgrounded(run.session);
+                resolveRunning();
+              }, yieldWindow);
+            }
+          }
+
+          run.promise
+            .then((outcome) => {
+              if (yieldTimer) {
+                clearTimeout(yieldTimer);
+              }
+              if (yielded || run.session.backgrounded) {
+                return;
+              }
+              resolve(
+                buildExecForegroundResult({
+                  outcome,
+                  cwd: run.session.cwd,
+                  warningText: getWarningText(),
+                }),
+              );
+            })
+            .catch((err) => {
+              if (yieldTimer) {
+                clearTimeout(yieldTimer);
+              }
+              if (yielded || run.session.backgrounded) {
+                return;
+              }
+              reject(err as Error);
+            });
+        });
+      } finally {
+        await forcedLease?.closeAndCleanup();
+      }
     },
   };
 }

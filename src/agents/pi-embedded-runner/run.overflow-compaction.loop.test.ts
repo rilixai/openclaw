@@ -8,6 +8,7 @@ import {
 } from "./run.overflow-compaction.fixture.js";
 import {
   loadRunOverflowCompactionHarness,
+  mockedClassifyFailoverReason,
   mockedContextEngine,
   mockedCompactDirect,
   mockedIsCompactionFailureError,
@@ -29,6 +30,8 @@ describe("overflow compaction in run loop", () => {
 
   beforeEach(() => {
     mockedRunEmbeddedAttempt.mockReset();
+    mockedClassifyFailoverReason.mockReset();
+    mockedClassifyFailoverReason.mockReturnValue(null);
     mockedCompactDirect.mockReset();
     mockedSessionLikelyHasOversizedToolResults.mockReset();
     mockedTruncateOversizedToolResultsInSession.mockReset();
@@ -170,6 +173,65 @@ describe("overflow compaction in run loop", () => {
       expect.stringContaining("Truncated 1 tool result(s)"),
     );
     expect(result.meta.error).toBeUndefined();
+  });
+
+  it("retries transient compaction failures without truncating session history", async () => {
+    queueOverflowAttemptWithOversizedToolOutput(mockedRunEmbeddedAttempt, makeOverflowError());
+    mockedRunEmbeddedAttempt.mockResolvedValueOnce(makeAttemptResult({ promptError: null }));
+
+    mockedCompactDirect
+      .mockResolvedValueOnce({
+        ok: false,
+        compacted: false,
+        reason: "HTTP 503: provider temporarily overloaded",
+      })
+      .mockResolvedValueOnce(
+        makeCompactionSuccess({
+          summary: "Compacted after transient provider recovery",
+          firstKeptEntryId: "entry-6",
+          tokensBefore: 140000,
+        }),
+      );
+    mockedClassifyFailoverReason.mockImplementation((message: string) =>
+      message.includes("503") ? "overloaded" : null,
+    );
+    mockedSessionLikelyHasOversizedToolResults.mockReturnValue(true);
+
+    const result = await runEmbeddedPiAgent(baseParams);
+
+    expect(mockedCompactDirect).toHaveBeenCalledTimes(2);
+    expect(mockedTruncateOversizedToolResultsInSession).not.toHaveBeenCalled();
+    expect(mockedRunEmbeddedAttempt).toHaveBeenCalledTimes(2);
+    expect(mockedLog.warn).toHaveBeenCalledWith(
+      expect.stringContaining("retrying compaction (2/3) without truncating history"),
+    );
+    expect(result.meta.error).toBeUndefined();
+  });
+
+  it("surfaces exhausted transient compaction failures without truncating session history", async () => {
+    queueOverflowAttemptWithOversizedToolOutput(mockedRunEmbeddedAttempt, makeOverflowError());
+    mockedCompactDirect.mockResolvedValue({
+      ok: false,
+      compacted: false,
+      reason: "HTTP 429: rate limit exceeded",
+    });
+    mockedClassifyFailoverReason.mockReturnValue("rate_limit");
+    mockedSessionLikelyHasOversizedToolResults.mockReturnValue(true);
+
+    const result = await runEmbeddedPiAgent(baseParams);
+
+    expect(mockedCompactDirect).toHaveBeenCalledTimes(3);
+    expect(mockedTruncateOversizedToolResultsInSession).not.toHaveBeenCalled();
+    expect(mockedRunEmbeddedAttempt).toHaveBeenCalledTimes(1);
+    expect(result.meta.error).toEqual({
+      kind: "compaction_failure",
+      message: "HTTP 429: rate limit exceeded",
+    });
+    expect(result.meta.terminal).toMatchObject({
+      kind: "provider_failure",
+      reason: "rate_limit",
+      provider: "anthropic",
+    });
   });
 
   it("retries after fallback truncation for a mixed oversized-plus-aggregate tool tail", async () => {

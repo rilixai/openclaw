@@ -138,6 +138,7 @@ LABEL org.opencontainers.image.base.name="docker.io/library/node:24-bookworm-sli
 
 # ── Stage 3: Runtime ────────────────────────────────────────────
 FROM base-${OPENCLAW_VARIANT}
+ARG OPENCLAW_SOURCE_REVISION=unknown
 ARG OPENCLAW_VARIANT
 ARG OPENCLAW_BUNDLED_PLUGIN_DIR
 ARG OPENCLAW_DOCKER_APT_UPGRADE
@@ -150,8 +151,16 @@ LABEL org.opencontainers.image.source="https://github.com/openclaw/openclaw" \
   org.opencontainers.image.url="https://openclaw.ai" \
   org.opencontainers.image.documentation="https://docs.openclaw.ai/install/docker" \
   org.opencontainers.image.licenses="MIT" \
+  org.opencontainers.image.revision="${OPENCLAW_SOURCE_REVISION}" \
   org.opencontainers.image.title="OpenClaw" \
   org.opencontainers.image.description="OpenClaw gateway and CLI runtime container image"
+
+# MultiVerse checks this attestation before starting a credential-bearing
+# gateway. The corresponding runtime gate is OPENCLAW_EXEC_FORCE_SANDBOX=1.
+LABEL io.multiverse.openclaw.exec-force-sandbox="1" \
+  io.multiverse.openclaw.exec-call-correlation="1" \
+  io.multiverse.openclaw.exec-call-leases="1" \
+  io.multiverse.openclaw.structured-terminal="1"
 
 WORKDIR /app
 

@@ -208,6 +208,7 @@ describe("timeout-triggered compaction", () => {
     mockedRunEmbeddedAttempt.mockResolvedValueOnce(
       makeAttemptResult({
         timedOut: true,
+        aborted: true,
         lastAssistant: {
           usage: { input: 20000 },
         } as never,
@@ -220,6 +221,12 @@ describe("timeout-triggered compaction", () => {
     expect(mockedCompactDirect).not.toHaveBeenCalled();
     expect(result.payloads?.[0]?.isError).toBe(true);
     expect(result.payloads?.[0]?.text).toContain("timed out");
+    expect(result.meta.terminal).toEqual(
+      expect.objectContaining({
+        kind: "provider_failure",
+        reason: "timeout",
+      }),
+    );
   });
 
   it("points idle-timeout errors at the LLM idle timeout config key", async () => {

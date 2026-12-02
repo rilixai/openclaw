@@ -80,6 +80,9 @@ type SpawnBaseInput = {
   captureOutput?: boolean;
   onStdout?: (chunk: string) => void;
   onStderr?: (chunk: string) => void;
+  signal?: AbortSignal;
+  /** Complete any bounded protocol drain before terminating the process. */
+  beforeTerminate?: () => Promise<void>;
 };
 
 type SpawnChildInput = SpawnBaseInput & {

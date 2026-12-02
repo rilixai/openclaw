@@ -1,9 +1,6 @@
 {
   "id": "anthropic-vertex",
-  "enabledByDefault": true,
-  "providers": ["anthropic-vertex"],
-  "providerDiscoveryEntry": "./provider-discovery.ts",
-  "nonSecretAuthMarkers": ["gcp-vertex-credentials"],
+  "enabledByDefault": false,
   "configSchema": {
     "type": "object",
     "additionalProperties": false,

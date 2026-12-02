@@ -5,6 +5,7 @@ import {
   loadEnabledBundlePiSettingsSnapshot,
   resolveEmbeddedPiProjectSettingsPolicy,
 } from "./pi-project-settings-snapshot.js";
+import { applyPiRetrySettings } from "./pi-retry-settings.js";
 import { applyPiCompactionSettingsFromConfig } from "./pi-settings.js";
 
 export {
@@ -45,6 +46,7 @@ export function createPreparedEmbeddedPiSettingsManager(params: {
   contextTokenBudget?: number;
 }): SettingsManager {
   const settingsManager = createEmbeddedPiSettingsManager(params);
+  applyPiRetrySettings(settingsManager);
   applyPiCompactionSettingsFromConfig({
     settingsManager,
     cfg: params.cfg,

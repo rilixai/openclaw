@@ -231,6 +231,71 @@ describe("process supervisor", () => {
     expect(exit.timedOut).toBe(true);
   });
 
+  it("drains before killing a process at its overall timeout", async () => {
+    vi.useFakeTimers();
+    const adapter = createStubChildAdapter({
+      onKill: (signal, current) => {
+        current.settle(null, signal ?? "SIGKILL");
+      },
+    });
+    createChildAdapterMock.mockResolvedValue(adapter);
+    let finishDrain!: () => void;
+    const beforeTerminate = vi.fn(
+      async () =>
+        await new Promise<void>((resolve) => {
+          finishDrain = resolve;
+        }),
+    );
+
+    const supervisor = createProcessSupervisor();
+    const run = await spawnChild(supervisor, {
+      sessionId: "s-drain",
+      argv: createSilentIdleArgv(),
+      timeoutMs: 1,
+      stdinMode: "pipe-closed",
+      beforeTerminate,
+    });
+
+    const exitPromise = run.wait();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(beforeTerminate).toHaveBeenCalledTimes(1);
+    expect(adapter.killMock).not.toHaveBeenCalled();
+
+    finishDrain();
+    const exit = await exitPromise;
+    expect(adapter.killMock).toHaveBeenCalledWith("SIGKILL");
+    expect(exit.reason).toBe("overall-timeout");
+  });
+
+  it("still kills a timed-out process when its bounded drain fails", async () => {
+    vi.useFakeTimers();
+    const adapter = createStubChildAdapter({
+      onKill: (signal, current) => {
+        current.settle(null, signal ?? "SIGKILL");
+      },
+    });
+    createChildAdapterMock.mockResolvedValue(adapter);
+    const beforeTerminate = vi.fn(async () => {
+      throw new Error("drain deadline expired");
+    });
+
+    const supervisor = createProcessSupervisor();
+    const run = await spawnChild(supervisor, {
+      sessionId: "s-failed-drain",
+      argv: createSilentIdleArgv(),
+      timeoutMs: 1,
+      stdinMode: "pipe-closed",
+      beforeTerminate,
+    });
+
+    const exitPromise = run.wait();
+    await vi.advanceTimersByTimeAsync(1);
+    const exit = await exitPromise;
+    expect(beforeTerminate).toHaveBeenCalledTimes(1);
+    expect(adapter.killMock).toHaveBeenCalledWith("SIGKILL");
+    expect(exit.reason).toBe("overall-timeout");
+  });
+
   it("can stream output without retaining it in RunExit payload", async () => {
     const adapter = createStubChildAdapter();
     createChildAdapterMock.mockResolvedValue(adapter);

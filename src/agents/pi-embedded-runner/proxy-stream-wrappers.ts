@@ -102,6 +102,24 @@ export function createOpenRouterWrapper(
       },
       (payload) => {
         normalizeProxyReasoningPayload(payload, thinkingLevel);
+        // Backport (upstream main packages/ai openai-completions.ts): attach
+        // OpenRouter provider routing from model.compat. The extension's
+        // wrapOpenRouterProviderStream injects compat.openRouterRouting, but
+        // this pinned version's request builders never consumed it, so
+        // routing preferences (e.g. quantization pins) silently never
+        // reached the request body.
+        if (payload && typeof payload === "object") {
+          const routing = (model.compat as Record<string, unknown> | undefined)
+            ?.openRouterRouting;
+          if (
+            routing &&
+            typeof routing === "object" &&
+            !Array.isArray(routing) &&
+            Object.keys(routing as Record<string, unknown>).length > 0
+          ) {
+            (payload as Record<string, unknown>).provider = routing;
+          }
+        }
       },
     );
   };

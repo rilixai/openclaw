@@ -1,5 +1,8 @@
 import { readStringValue } from "../shared/string-coerce.js";
-import { resolveProviderRequestCapabilities } from "./provider-attribution.js";
+import {
+  resolveProviderEndpoint,
+  resolveProviderRequestCapabilities,
+} from "./provider-attribution.js";
 
 type OpenAITransportKind = "stream" | "websocket";
 
@@ -44,6 +47,13 @@ export function resolveOpenAIStrictToolSetting(
   model: OpenAIStrictToolModel,
   options?: { transport?: OpenAITransportKind; supportsStrictMode?: boolean },
 ): boolean | undefined {
+  const endpoint = resolveProviderEndpoint(optionalString(model.baseUrl));
+  if (endpoint.hostname?.endsWith(".api.openai.com")) {
+    // Regional OpenAI Responses endpoints otherwise fall through to
+    // `undefined`, which lets the server normalize authored optional fields
+    // into a strict schema. Preserve the caller's schema explicitly.
+    return false;
+  }
   if (resolvesToNativeOpenAIStrictTools(model, options?.transport ?? "stream")) {
     return true;
   }

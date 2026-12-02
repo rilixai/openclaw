@@ -4,6 +4,7 @@ import { streamSimple } from "@mariozechner/pi-ai";
 import type { SettingsManager } from "@mariozechner/pi-coding-agent";
 import type { ThinkLevel } from "../../auto-reply/thinking.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { createMultiverseRequestPolicyWrapper } from "../../plugin-sdk/provider-stream-shared.js";
 import {
   prepareProviderExtraParams as prepareProviderExtraParamsRuntime,
   wrapProviderStreamFn as wrapProviderStreamFnRuntime,
@@ -111,6 +112,27 @@ type CacheRetentionStreamOptions = Partial<SimpleStreamOptions> & {
   cachedContent?: string;
   openaiWsWarmup?: boolean;
 };
+
+/** Summaries call completeSimple directly, outside the agent's stream wrappers. */
+export function resolveCompactionModel(params: {
+  model: ProviderRuntimeModel;
+  cfg: OpenClawConfig | undefined;
+  provider: string;
+  modelId: string;
+  agentId?: string;
+}): ProviderRuntimeModel {
+  if (params.provider !== "openrouter") {
+    return params.model;
+  }
+  const routing = resolvePreparedExtraParams(params).provider;
+  if (routing === null || typeof routing !== "object" || Array.isArray(routing)) {
+    return params.model;
+  }
+  return {
+    ...params.model,
+    compat: { ...params.model.compat, openRouterRouting: routing },
+  };
+}
 type SupportedTransport = Exclude<CacheRetentionStreamOptions["transport"], undefined>;
 
 function resolveSupportedTransport(value: unknown): SupportedTransport | undefined {
@@ -511,6 +533,13 @@ export function applyExtraParamsToAgent(
     ...wrapperContext,
     providerWrapperHandled,
   });
+  // Outermost, so no wrapper above can override the registry request policy.
+  agent.streamFn =
+    createMultiverseRequestPolicyWrapper(agent.streamFn, {
+      provider,
+      modelId,
+      thinkingLevel,
+    }) ?? agent.streamFn;
 
   return { effectiveExtraParams };
 }

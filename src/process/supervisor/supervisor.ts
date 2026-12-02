@@ -105,11 +105,19 @@ export function createProcessSupervisor(): ProcessSupervisor {
     };
 
     let cancelAdapter: ((reason: TerminationReason) => void) | null = null;
+    let terminationPromise: Promise<void> | null = null;
 
     const requestCancel = (reason: TerminationReason) => {
       setForcedReason(reason);
       cancelAdapter?.(reason);
     };
+
+    const onAbort = () => requestCancel("manual-cancel");
+    const removeAbortListener = () => input.signal?.removeEventListener("abort", onAbort);
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+    if (input.signal?.aborted) {
+      onAbort();
+    }
 
     const touchOutput = () => {
       registry.touchOutput(runId);
@@ -150,6 +158,7 @@ export function createProcessSupervisor(): ProcessSupervisor {
               windowsVerbatimArguments: input.windowsVerbatimArguments,
               input: input.input,
               stdinMode: input.stdinMode,
+              signal: input.signal,
             });
 
       registry.updateState(runId, "running", { pid: adapter.pid });
@@ -169,8 +178,22 @@ export function createProcessSupervisor(): ProcessSupervisor {
         if (settled) {
           return;
         }
-        adapter.kill("SIGKILL");
+        if (!input.beforeTerminate) {
+          adapter.kill("SIGKILL");
+          return;
+        }
+        terminationPromise ??= Promise.resolve()
+          .then(input.beforeTerminate)
+          .catch(() => undefined)
+          .then(() => {
+            if (!settled) {
+              adapter.kill("SIGKILL");
+            }
+          });
       };
+      if (forcedReason) {
+        cancelAdapter(forcedReason);
+      }
 
       if (overallTimeoutMs) {
         timeoutTimer = setTimeout(() => {
@@ -214,6 +237,7 @@ export function createProcessSupervisor(): ProcessSupervisor {
         }
         settled = true;
         clearTimers();
+        removeAbortListener();
         adapter.dispose();
         active.delete(runId);
 
@@ -239,6 +263,7 @@ export function createProcessSupervisor(): ProcessSupervisor {
         if (!settled) {
           settled = true;
           clearTimers();
+          removeAbortListener();
           active.delete(runId);
           adapter.dispose();
           registry.finalize(runId, {
@@ -267,6 +292,7 @@ export function createProcessSupervisor(): ProcessSupervisor {
       });
       return managedRun;
     } catch (err) {
+      removeAbortListener();
       registry.finalize(runId, {
         reason: "spawn-error",
         exitCode: null,

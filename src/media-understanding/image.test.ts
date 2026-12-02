@@ -89,6 +89,67 @@ describe("describeImageWithModel", () => {
     });
   });
 
+  it.each(["google-vertex", "anthropic-vertex"])(
+    "rejects Vertex provider %s before image completion dispatch",
+    async (provider) => {
+      const find = vi.fn(() => ({
+        provider,
+        id: "vertex-image-model",
+        input: ["text", "image"],
+      }));
+      discoverModelsMock.mockReturnValue({ find });
+
+      await expect(
+        describeImageWithModel({
+          cfg: {},
+          agentDir: "/tmp/openclaw-agent",
+          provider,
+          model: "vertex-image-model",
+          buffer: Buffer.from("png-bytes"),
+          fileName: "image.png",
+          mime: "image/png",
+        }),
+      ).rejects.toThrow("Vertex AI routing is unsupported");
+      expect(find).not.toHaveBeenCalled();
+      expect(getApiKeyForModelMock).not.toHaveBeenCalled();
+      expect(completeMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("allows provider ids that only contain a Vertex provider id", async () => {
+    const provider = "google-vertex-compatible";
+    discoverModelsMock.mockReturnValue({
+      find: vi.fn(() => ({
+        api: "openai-completions",
+        provider,
+        id: "compatible-image-model",
+        input: ["text", "image"],
+      })),
+    });
+    completeMock.mockResolvedValue({
+      role: "assistant",
+      api: "openai-completions",
+      provider,
+      model: "compatible-image-model",
+      stopReason: "stop",
+      timestamp: Date.now(),
+      content: [{ type: "text", text: "compatible ok" }],
+    });
+
+    await expect(
+      describeImageWithModel({
+        cfg: {},
+        agentDir: "/tmp/openclaw-agent",
+        provider,
+        model: "compatible-image-model",
+        buffer: Buffer.from("png-bytes"),
+        fileName: "image.png",
+        mime: "image/png",
+      }),
+    ).resolves.toEqual({ text: "compatible ok", model: "compatible-image-model" });
+    expect(completeMock).toHaveBeenCalledOnce();
+  });
+
   it("routes minimax-portal image models through the MiniMax VLM endpoint", async () => {
     const authStore = { version: 1, profiles: {} };
     const result = await describeImageWithModel({

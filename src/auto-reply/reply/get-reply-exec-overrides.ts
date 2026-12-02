@@ -1,4 +1,5 @@
 import type { ExecToolDefaults } from "../../agents/bash-tools.js";
+import { isExecSandboxForced } from "../../agents/exec-sandbox-lockdown.js";
 import type { SessionEntry } from "../../config/sessions.js";
 import type { InlineDirectives } from "./directive-handling.parse.js";
 
@@ -9,6 +10,20 @@ export function resolveReplyExecOverrides(params: {
   sessionEntry?: SessionEntry;
   agentExecDefaults?: ReplyExecOverrides;
 }): ReplyExecOverrides | undefined {
+  if (isExecSandboxForced()) {
+    return {
+      host: "sandbox",
+      security:
+        params.directives.execSecurity ??
+        (params.sessionEntry?.execSecurity as ReplyExecOverrides["security"]) ??
+        params.agentExecDefaults?.security,
+      ask:
+        params.directives.execAsk ??
+        (params.sessionEntry?.execAsk as ReplyExecOverrides["ask"]) ??
+        params.agentExecDefaults?.ask,
+      node: undefined,
+    };
+  }
   const host =
     params.directives.execHost ??
     (params.sessionEntry?.execHost as ReplyExecOverrides["host"]) ??

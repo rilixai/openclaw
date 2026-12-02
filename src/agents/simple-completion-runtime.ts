@@ -15,6 +15,7 @@ import {
   resolveModelRefFromString,
 } from "./model-selection.js";
 import { resolveModel } from "./pi-embedded-runner/model.js";
+import { rejectVertexProvider } from "./vertex-provider-guard.js";
 
 type SimpleCompletionAuthStorage = {
   setRuntimeApiKey: (provider: string, apiKey: string) => void;
@@ -244,6 +245,7 @@ export async function completeWithPreparedSimpleCompletionModel(params: {
   context: Parameters<typeof complete>[1];
   options?: SimpleCompletionModelOptions;
 }) {
+  rejectVertexProvider(params.model.provider);
   return await complete(params.model, params.context, {
     ...params.options,
     apiKey: params.auth.apiKey,

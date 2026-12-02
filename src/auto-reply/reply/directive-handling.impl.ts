@@ -1,6 +1,7 @@
 import { resolveAgentDir, resolveSessionAgentId } from "../../agents/agent-scope.js";
 import { renderExecTargetLabel } from "../../agents/bash-tools.exec-runtime.js";
 import { resolveExecDefaults } from "../../agents/exec-defaults.js";
+import { isExecSandboxForced } from "../../agents/exec-sandbox-lockdown.js";
 import { resolveFastModeState } from "../../agents/fast-mode.js";
 import { resolveSandboxRuntimeStatus } from "../../agents/sandbox.js";
 import { updateSessionStore } from "../../config/sessions.js";
@@ -61,6 +62,7 @@ export async function handleDirectiveOnly(
     currentReasoningLevel,
     currentElevatedLevel,
   } = params;
+  const forceSandboxExec = isExecSandboxForced();
   const delegatedTraceAllowed = (params.gatewayClientScopes ?? []).includes("operator.admin");
   if (directives.hasTraceDirective && !params.senderIsOwner && !delegatedTraceAllowed) {
     return {
@@ -402,7 +404,7 @@ export async function handleDirectiveOnly(
     }
     if (directives.hasExecDirective && directives.hasExecOptions && allowInternalExecPersistence) {
       if (directives.execHost) {
-        sessionEntry.execHost = directives.execHost;
+        sessionEntry.execHost = forceSandboxExec ? "sandbox" : directives.execHost;
       }
       if (directives.execSecurity) {
         sessionEntry.execSecurity = directives.execSecurity;
@@ -411,7 +413,11 @@ export async function handleDirectiveOnly(
         sessionEntry.execAsk = directives.execAsk;
       }
       if (directives.execNode) {
-        sessionEntry.execNode = directives.execNode;
+        if (forceSandboxExec) {
+          delete sessionEntry.execNode;
+        } else {
+          sessionEntry.execNode = directives.execNode;
+        }
       }
     }
     if (modelSelection) {
@@ -555,7 +561,7 @@ export async function handleDirectiveOnly(
   if (directives.hasExecDirective && directives.hasExecOptions && allowInternalExecPersistence) {
     const execParts: string[] = [];
     if (directives.execHost) {
-      execParts.push(`host=${directives.execHost}`);
+      execParts.push(`host=${forceSandboxExec ? "sandbox" : directives.execHost}`);
     }
     if (directives.execSecurity) {
       execParts.push(`security=${directives.execSecurity}`);
@@ -563,7 +569,7 @@ export async function handleDirectiveOnly(
     if (directives.execAsk) {
       execParts.push(`ask=${directives.execAsk}`);
     }
-    if (directives.execNode) {
+    if (directives.execNode && !forceSandboxExec) {
       execParts.push(`node=${directives.execNode}`);
     }
     if (execParts.length > 0) {

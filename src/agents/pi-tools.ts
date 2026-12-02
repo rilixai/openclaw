@@ -19,6 +19,7 @@ import type { ProcessToolDefaults } from "./bash-tools.process.js";
 import { execSchema, processSchema } from "./bash-tools.schemas.js";
 import { listChannelAgentTools } from "./channel-tools.js";
 import { shouldSuppressManagedWebSearchTool } from "./codex-native-web-search.js";
+import { isExecSandboxForced } from "./exec-sandbox-lockdown.js";
 import { resolveImageSanitizationLimits } from "./image-sanitization.js";
 import type { ModelAuthMode } from "./model-auth.js";
 import { createOpenClawTools } from "./openclaw-tools.js";
@@ -482,13 +483,21 @@ export function createOpenClawCodingTools(options?: {
     return [tool];
   });
   const { cleanupMs: cleanupMsOverride, ...execDefaults } = options?.exec ?? {};
+  const forceSandboxExec = isExecSandboxForced();
   const execTool = createLazyExecTool({
     ...execDefaults,
-    host: options?.exec?.host ?? execConfig.host,
+    host: forceSandboxExec ? "sandbox" : (options?.exec?.host ?? execConfig.host),
     security: options?.exec?.security ?? execConfig.security,
     ask: options?.exec?.ask ?? execConfig.ask,
     trigger: options?.trigger,
-    node: options?.exec?.node ?? execConfig.node,
+    node: forceSandboxExec ? undefined : (options?.exec?.node ?? execConfig.node),
+    elevated: forceSandboxExec
+      ? {
+          enabled: false,
+          allowed: false,
+          defaultLevel: "off",
+        }
+      : execDefaults.elevated,
     pathPrepend: options?.exec?.pathPrepend ?? execConfig.pathPrepend,
     safeBins: options?.exec?.safeBins ?? execConfig.safeBins,
     strictInlineEval: options?.exec?.strictInlineEval ?? execConfig.strictInlineEval,

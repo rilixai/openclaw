@@ -3,7 +3,7 @@ import { streamSimple } from "@mariozechner/pi-ai";
 import { streamWithPayloadPatch } from "../agents/pi-embedded-runner/stream-payload-utils.js";
 import { visitObjectContentBlocks } from "../shared/message-content-blocks.js";
 import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
-import type { ProviderWrapStreamFnContext } from "./plugin-entry.js";
+import type { ProviderRuntimeModel, ProviderWrapStreamFnContext } from "./plugin-entry.js";
 
 export type ProviderStreamWrapperFactory =
   | ((streamFn: StreamFn | undefined) => StreamFn | undefined)
@@ -163,13 +163,252 @@ export function isGoogleGemini3ProModel(modelId: string): boolean {
   return /(?:^|\/)gemini-(?:3(?:\.\d+)?-pro|pro-latest)(?:-|$)/.test(normalized);
 }
 
+// Model policy is supplied by the repository launcher for each run.
+export type MultiverseModelPolicy = {
+  provider?: string;
+  supportsSampling?: boolean;
+  thinkingEfforts?: string[];
+  adaptiveThinking?: "supported" | "required";
+  gatewayTemplate?: string;
+  api?: string;
+  baseUrl?: string;
+  input?: Array<"text" | "image">;
+  contextTokens?: number;
+  contextWindow?: number;
+  maxTokens?: number;
+  reasoning?: boolean;
+  cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
+  preserveThinking?: boolean;
+  thinkingLevel?: string;
+  requestTemperature?: number;
+  thinkingBudgetTokens?: number;
+  requestMaxTokens?: number;
+  effortWithBudget?: boolean;
+};
+
+// Plugins catch ordinary import errors and continue loading. A missing policy
+// must stop startup, rather than silently disable request shaping.
+function multiversePolicyError(): never {
+  console.error("Missing or invalid MULTIVERSE_MODEL_POLICY; use the repository launcher");
+  process.exit(78);
+}
+
+const MV_MODEL_POLICY: Record<string, MultiverseModelPolicy> = (() => {
+  const input = process.env["MULTIVERSE_MODEL_POLICY"];
+  if (!input) return multiversePolicyError();
+  try {
+    const parsed = JSON.parse(input);
+    if (parsed?.version !== 1 || !parsed.models || typeof parsed.models !== "object" || Array.isArray(parsed.models)) {
+      return multiversePolicyError();
+    }
+    return parsed.models;
+  } catch {
+    return multiversePolicyError();
+  }
+})();
+
+/** Policy for a model id, accepting bare or `provider/`-qualified ids. */
+export function multiverseModelPolicy(
+  modelId: string | undefined,
+): MultiverseModelPolicy | undefined {
+  const key = String(modelId ?? "")
+    .trim()
+    .toLowerCase()
+    .split("/")
+    .pop();
+  return key ? MV_MODEL_POLICY[key] : undefined;
+}
+
+/** Apply declared limits and reasoning after catalog/dynamic resolution, without replacing routes. */
+export function applyMultiverseModelLimits(model: ProviderRuntimeModel): ProviderRuntimeModel {
+  const policy = multiverseModelPolicy(model.id);
+  const provider = normalizeLowercaseStringOrEmpty(model.provider);
+  if (!policy || policy.provider !== provider) {
+    return model;
+  }
+  const contextTokens =
+    policy.contextTokens ?? (provider === "openai" ? policy.contextWindow : undefined);
+  return {
+    ...model,
+    ...(policy.contextWindow === undefined ? {} : { contextWindow: policy.contextWindow }),
+    ...(contextTokens === undefined ? {} : { contextTokens }),
+    ...(policy.maxTokens === undefined ? {} : { maxTokens: policy.maxTokens }),
+    // The registration, not the catalog, says whether the model thinks. A
+    // non-thinking one then gets no thinking configuration on the wire.
+    ...(typeof policy.reasoning === "boolean" ? { reasoning: policy.reasoning } : {}),
+  };
+}
+
+/** Every described model, for attestation tests that must not restate ids. */
+export function multiverseModelPolicyEntries(): Array<[string, MultiverseModelPolicy]> {
+  return Object.entries(MV_MODEL_POLICY);
+}
+
+/**
+ * Whether the registration for `provider/modelId` declares `effort`: on its
+ * ladder, or as its configured level (validated against the declared or
+ * provider-default ladder at launch).
+ */
+export function multiverseDeclaresThinkingEffort(
+  provider: string | undefined,
+  modelId: string | undefined,
+  effort: string | undefined,
+): boolean {
+  const policy = multiverseModelPolicy(modelId);
+  return Boolean(
+    effort &&
+      policy?.provider === normalizeLowercaseStringOrEmpty(provider) &&
+      (policy.thinkingEfforts?.includes(effort) || policy.thinkingLevel === effort),
+  );
+}
+
+const SAMPLING_KEYS = ["temperature", "top_p", "top_k"] as const;
+const GOOGLE_SAMPLING_KEYS = ["temperature", "topP", "topK"] as const;
+
+/**
+ * Registry request policy applied to every provider's final payload.
+ *
+ * - Effort: the runtime maps a thinking level onto a provider effort through
+ *   id lists (and collapses "max" into "xhigh"), so a declared rung those
+ *   lists predate is silently lowered. When the selected level is on the
+ *   registry ladder, the outgoing effort field carries exactly that level.
+ * - Sampling: a registration with supportsSampling=false never receives
+ *   temperature/top_p/top_k, whichever provider transport built the request.
+ * - Anthropic forbids sampling parameters alongside extended or adaptive
+ *   thinking, so an Anthropic request with thinking on carries none.
+ */
+export function applyMultiverseRequestPolicy(
+  payload: Record<string, unknown>,
+  params: { provider: string; modelId: string; thinkingLevel?: string },
+): void {
+  const level = params.thinkingLevel;
+  if (multiverseDeclaresThinkingEffort(params.provider, params.modelId, level)) {
+    const outputConfig = payload.output_config as Record<string, unknown> | undefined;
+    if (outputConfig && typeof outputConfig === "object" && "effort" in outputConfig) {
+      outputConfig.effort = level;
+    }
+    const reasoning = payload.reasoning as Record<string, unknown> | undefined;
+    if (reasoning && typeof reasoning === "object" && "effort" in reasoning) {
+      reasoning.effort = level;
+    }
+    if (typeof payload.reasoning_effort === "string") {
+      payload.reasoning_effort = level;
+    }
+  }
+  const policy = multiverseModelPolicy(params.modelId);
+  // A manual-budget Claude registration declares its thinking budget (and
+  // output cap) instead of a level; the runtime's level-to-budget table must
+  // not replace it. An effort accompanies the budget only when declared.
+  const manual = payload.thinking as Record<string, unknown> | undefined;
+  if (
+    policy?.provider === normalizeLowercaseStringOrEmpty(params.provider) &&
+    typeof policy.thinkingBudgetTokens === "number" &&
+    manual &&
+    typeof manual === "object" &&
+    manual.type === "enabled"
+  ) {
+    manual.budget_tokens = policy.thinkingBudgetTokens;
+    if (typeof policy.requestMaxTokens === "number") {
+      payload.max_tokens = policy.requestMaxTokens;
+    }
+    if (policy.effortWithBudget && level) {
+      payload.output_config = {
+        ...(payload.output_config as Record<string, unknown> | undefined),
+        effort: level,
+      };
+    }
+  }
+  const noSampling =
+    policy?.provider === normalizeLowercaseStringOrEmpty(params.provider) &&
+    policy.supportsSampling === false;
+  const thinking = payload.thinking as { type?: unknown } | undefined;
+  const anthropicThinking =
+    !!thinking && typeof thinking === "object" && thinking.type !== "disabled";
+  if (noSampling || anthropicThinking) {
+    for (const key of SAMPLING_KEYS) {
+      delete payload[key];
+    }
+  }
+  const generationConfig = payload.generationConfig as Record<string, unknown> | undefined;
+  if (noSampling && generationConfig && typeof generationConfig === "object") {
+    for (const key of GOOGLE_SAMPLING_KEYS) {
+      delete generationConfig[key];
+    }
+  }
+}
+
+// The vendored summarizer (pi-coding-agent compaction.js) calls the model
+// outside every stream wrapper; it applies this same request policy through
+// the hook (onPayload), so summaries follow the registration like turns do.
+(globalThis as Record<symbol, unknown>)[Symbol.for("io.multiverse.openclaw.request-policy")] =
+  applyMultiverseRequestPolicy;
+
+export function createMultiverseRequestPolicyWrapper(
+  baseStreamFn: StreamFn | undefined,
+  params: { provider: string; modelId: string; thinkingLevel?: string },
+): StreamFn | undefined {
+  if (!baseStreamFn) {
+    return baseStreamFn;
+  }
+  return (model, context, options) =>
+    streamWithPayloadPatch(baseStreamFn, model, context, options, (payload) =>
+      applyMultiverseRequestPolicy(payload, params),
+    );
+}
+
+function multiverseThinkingEfforts(modelId: string | undefined): string[] | undefined {
+  // Only a Google entry describes a Gemini thinking-level ladder; Claude and
+  // OpenAI entries carry effort ladders too.
+  const policy = multiverseModelPolicy(modelId);
+  return policy?.provider === "google" ? policy.thinkingEfforts : undefined;
+}
+
 export function isGoogleGemini3FlashModel(modelId: string): boolean {
   const normalized = normalizeLowercaseStringOrEmpty(modelId);
+  // A registered model whose policy declares an effort ladder is a
+  // thinking-level model even when its id postdates the pattern below.
+  if (multiverseThinkingEfforts(normalized)) {
+    return true;
+  }
   return /(?:^|\/)gemini-(?:3(?:\.\d+)?-flash|flash(?:-lite)?-latest)(?:-|$)/.test(normalized);
 }
 
 export function isGoogleGemini3ThinkingLevelModel(modelId: string): boolean {
   return isGoogleGemini3ProModel(modelId) || isGoogleGemini3FlashModel(modelId);
+}
+
+// A registered ladder is exact: a level on it is sent as itself, "off" sends
+// no level at all, and anything else fails the request -- never a remap to a
+// neighbouring rung (the launcher already refuses an out-of-ladder selection).
+function resolveDeclaredGoogleThinkingLevel(
+  modelId: string,
+  ladder: string[],
+  params: { thinkingLevel?: GoogleThinkingInputLevel; thinkingBudget?: number },
+): GoogleThinkingLevel | undefined {
+  let level: string | undefined = params.thinkingLevel;
+  if (level === undefined && typeof params.thinkingBudget === "number") {
+    level =
+      params.thinkingBudget <= 0
+        ? "off"
+        : params.thinkingBudget <= 2048
+          ? "low"
+          : params.thinkingBudget <= 8192
+            ? "medium"
+            : "high";
+  }
+  if (level === undefined || level === "off") {
+    return undefined;
+  }
+  if (level === "adaptive") {
+    level = "medium";
+  }
+  if (!ladder.includes(level)) {
+    throw new Error(
+      `MultiVerse: thinking level "${level}" is outside the registered ladder` +
+        ` [${ladder.join(", ")}] for ${modelId}`,
+    );
+  }
+  return level.toUpperCase() as GoogleThinkingLevel;
 }
 
 export function resolveGoogleGemini3ThinkingLevel(params: {
@@ -179,6 +418,10 @@ export function resolveGoogleGemini3ThinkingLevel(params: {
 }): GoogleThinkingLevel | undefined {
   if (typeof params.modelId !== "string") {
     return undefined;
+  }
+  const declared = multiverseThinkingEfforts(params.modelId);
+  if (declared) {
+    return resolveDeclaredGoogleThinkingLevel(params.modelId, declared, params);
   }
   if (isGoogleGemini3ProModel(params.modelId)) {
     switch (params.thinkingLevel) {

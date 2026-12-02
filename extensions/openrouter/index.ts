@@ -12,6 +12,7 @@ import {
   getOpenRouterModelCapabilities,
   loadOpenRouterModelCapabilities,
 } from "openclaw/plugin-sdk/provider-stream-family";
+import { multiverseDeclaresThinkingEffort } from "openclaw/plugin-sdk/provider-stream-shared";
 import { openrouterMediaUnderstandingProvider } from "./media-understanding-provider.js";
 import { applyOpenrouterConfig, OPENROUTER_DEFAULT_MODEL_REF } from "./onboard.js";
 import {
@@ -134,6 +135,10 @@ export default definePluginEntry({
       resolveReasoningOutputMode: () => "native",
       isModernModelRef: () => true,
       wrapStreamFn: wrapOpenRouterProviderStream,
+      supportsXHighThinking: ({ modelId }) =>
+        multiverseDeclaresThinkingEffort(PROVIDER_ID, modelId, "xhigh"),
+      supportsMaxThinking: ({ modelId }) =>
+        multiverseDeclaresThinkingEffort(PROVIDER_ID, modelId, "max"),
       isCacheTtlEligible: (ctx) => isOpenRouterCacheTtlModel(ctx.modelId),
     });
     api.registerMediaUnderstandingProvider(openrouterMediaUnderstandingProvider);

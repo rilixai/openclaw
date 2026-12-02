@@ -1,5 +1,6 @@
 import type { Model } from "@mariozechner/pi-ai";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { multiverseModelPolicyEntries } from "./multiverse-model-policy.js";
 
 const { buildGuardedModelFetchMock, guardedFetchMock } = vi.hoisted(() => ({
   buildGuardedModelFetchMock: vi.fn(),
@@ -71,6 +72,39 @@ describe("google transport stream", () => {
     buildGuardedModelFetchMock.mockReset();
     guardedFetchMock.mockReset();
     buildGuardedModelFetchMock.mockReturnValue(guardedFetchMock);
+  });
+
+  // Driven by the generated MultiVerse policy: a model registered with
+  // supports_sampling=False must never receive sampling controls, and no id is
+  // restated here.
+  const noSampling = multiverseModelPolicyEntries().filter(
+    ([, policy]) => policy.provider === "google" && policy.supportsSampling === false,
+  );
+  it("has at least one policy-described no-sampling model", () => {
+    expect(noSampling.length).toBeGreaterThan(0);
+  });
+  it.each(noSampling)("builds %s requests without sampling controls", (id, policy) => {
+    const model = buildGeminiModel({ id, maxTokens: policy.maxTokens ?? 65_536 });
+    const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
+    const request = buildGoogleGenerativeAiParams(model, context, {
+      temperature: 1,
+      maxTokens: policy.maxTokens ?? 65_536,
+      reasoning: "high",
+    });
+    expect(request.generationConfig).toEqual({
+      maxOutputTokens: policy.maxTokens ?? 65_536,
+      thinkingConfig: { includeThoughts: true, thinkingLevel: "HIGH" },
+    });
+    // No thinking requested: a registered ladder sends no thinking config at
+    // all; an undescribed Flash id keeps the gateway's MINIMAL.
+    expect(buildGoogleGenerativeAiParams(model, context, {}).generationConfig).toEqual(
+      policy.thinkingEfforts ? undefined : { thinkingConfig: { thinkingLevel: "MINIMAL" } },
+    );
+    // A model the policy does not describe keeps the gateway's own behavior.
+    const previous = buildGeminiModel({ id: "gemini-3.5-flash" });
+    expect(
+      buildGoogleGenerativeAiParams(previous, context, { temperature: 1 }).generationConfig,
+    ).toHaveProperty("temperature", 1);
   });
 
   it("uses the guarded fetch transport and parses Gemini SSE output", async () => {
@@ -257,6 +291,45 @@ describe("google transport stream", () => {
     );
   });
 
+  it.each([
+    ["text only", [{ text: "Let me call it." }], "MALFORMED_FUNCTION_CALL", "error", "Google finish reason MALFORMED_FUNCTION_CALL"],
+    ["a valid call", [{ functionCall: { name: "lookup", args: {} } }], "MALFORMED_FUNCTION_CALL", "toolUse", undefined],
+    ["another error finish", [{ text: "blocked" }], "SAFETY", "error", "An unknown error occurred"],
+  ])("names a Gemini malformed function-call finish with %s", async (_name, parts, finishReason, stopReason, errorMessage) => {
+    guardedFetchMock.mockResolvedValueOnce(
+      buildSseResponse([{ candidates: [{ content: { parts }, finishReason }] }]),
+    );
+    const model = attachModelProviderRequestTransport(
+      {
+        id: "gemini-3.1-pro-preview",
+        name: "Gemini 3.1 Pro Preview",
+        api: "google-generative-ai",
+        provider: "google",
+        baseUrl: "https://generativelanguage.googleapis.com",
+        reasoning: false,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 128000,
+        maxTokens: 8192,
+      } satisfies Model<"google-generative-ai">,
+      {},
+    );
+    const streamFn = createGoogleGenerativeAiTransportStreamFn();
+    const stream = await Promise.resolve(
+      streamFn(
+        model,
+        { messages: [{ role: "user", content: "hello", timestamp: 0 }] } as unknown as Parameters<
+          typeof streamFn
+        >[1],
+        { apiKey: "gemini-api-key" } as Parameters<typeof streamFn>[2],
+      ),
+    );
+    const result = await stream.result();
+
+    expect(result.stopReason).toBe(stopReason);
+    expect(result.errorMessage).toBe(errorMessage);
+  });
+
   it("coerces replayed malformed tool-call args to an object for Google payloads", () => {
     const params = buildGoogleGenerativeAiParams(buildGeminiModel(), {
       messages: [
@@ -322,6 +395,195 @@ describe("google transport stream", () => {
         },
       ],
     });
+  });
+
+  it("aliases a provider tool-call ID reused after compaction", async () => {
+    const response = (q: string) =>
+      buildSseResponse([
+        {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    functionCall: {
+                      id: "call_compacted_121129",
+                      name: "lookup",
+                      args: { q },
+                    },
+                  },
+                ],
+              },
+              finishReason: "STOP",
+            },
+          ],
+        },
+      ]);
+    guardedFetchMock
+      .mockResolvedValueOnce(response("first"))
+      .mockResolvedValueOnce(response("second"));
+    const model = buildGeminiModel({
+      id: "gemini-3.1-pro-preview",
+      name: "Gemini 3.1 Pro Preview",
+    });
+    const streamFn = createGoogleGenerativeAiTransportStreamFn();
+    const firstStream = await Promise.resolve(
+      streamFn(model, { messages: [] }, { apiKey: "gemini-api-key" }),
+    );
+    const firstResult = await firstStream.result();
+    const firstCall = firstResult.content.find((block) => block.type === "toolCall");
+    expect(firstCall).toMatchObject({
+      providerCallId: "call_compacted_121129",
+      arguments: { q: "first" },
+    });
+    expect(firstCall?.id).toMatch(/^multiverse_call_[0-9a-f-]+$/u);
+
+    // Compaction has removed the first call from the context passed to the
+    // transport, but a repeated provider ID must still get a fresh internal ID.
+    const secondStream = await Promise.resolve(
+      streamFn(model, { messages: [] }, { apiKey: "gemini-api-key" }),
+    );
+    const result = await secondStream.result();
+    const toolCall = result.content.find((block) => block.type === "toolCall");
+    expect(toolCall).toMatchObject({
+      type: "toolCall",
+      providerCallId: "call_compacted_121129",
+      name: "lookup",
+      arguments: { q: "second" },
+    });
+    expect(toolCall?.id).toMatch(/^multiverse_call_[0-9a-f-]+$/u);
+    expect(toolCall?.id).not.toBe(firstCall?.id);
+  });
+
+  it("round-trips provider IDs for parallel same-model Gemini calls and results", () => {
+    const model = buildGeminiModel({
+      id: "gemini-3.1-pro-preview",
+      name: "Gemini 3.1 Pro Preview",
+    });
+    const params = buildGoogleGenerativeAiParams(model, {
+      messages: [
+        {
+          role: "assistant",
+          provider: "google",
+          api: "google-generative-ai",
+          model: model.id,
+          stopReason: "toolUse",
+          timestamp: 1,
+          content: [
+            {
+              type: "toolCall",
+              id: "multiverse_call_1",
+              providerCallId: "provider_1",
+              name: "first",
+              arguments: {},
+            },
+            {
+              type: "toolCall",
+              id: "multiverse_call_2",
+              providerCallId: "provider_2",
+              name: "second",
+              arguments: {},
+            },
+          ],
+          usage: {
+            input: 1,
+            output: 1,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 2,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+        },
+        {
+          role: "toolResult",
+          toolCallId: "multiverse_call_1",
+          toolName: "first",
+          content: [{ type: "text", text: "one" }],
+          isError: false,
+          timestamp: 2,
+        },
+        {
+          role: "toolResult",
+          toolCallId: "multiverse_call_2",
+          toolName: "second",
+          content: [{ type: "text", text: "two" }],
+          isError: false,
+          timestamp: 3,
+        },
+      ],
+    });
+
+    expect(params.contents).toMatchObject([
+      {
+        role: "model",
+        parts: [
+          { functionCall: { id: "provider_1", name: "first" } },
+          { functionCall: { id: "provider_2", name: "second" } },
+        ],
+      },
+      {
+        role: "user",
+        parts: [
+          { functionResponse: { id: "provider_1", name: "first" } },
+          { functionResponse: { id: "provider_2", name: "second" } },
+        ],
+      },
+    ]);
+  });
+
+  it("does not replay a Google provider ID into a different model", () => {
+    const model = buildGeminiModel({
+      id: "gemini-3.1-pro-preview",
+      name: "Gemini 3.1 Pro Preview",
+    });
+    const params = buildGoogleGenerativeAiParams(model, {
+      messages: [
+        {
+          role: "assistant",
+          provider: "google",
+          api: "google-generative-ai",
+          model: "gemini-3.5-flash-preview",
+          stopReason: "toolUse",
+          timestamp: 1,
+          content: [
+            {
+              type: "toolCall",
+              id: "multiverse_call_internal",
+              providerCallId: "provider_private",
+              name: "lookup",
+              arguments: {},
+            },
+          ],
+          usage: {
+            input: 1,
+            output: 1,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 2,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+        },
+        {
+          role: "toolResult",
+          toolCallId: "multiverse_call_internal",
+          toolName: "lookup",
+          content: [{ type: "text", text: "done" }],
+          isError: false,
+          timestamp: 2,
+        },
+      ],
+    });
+
+    expect(params.contents).toMatchObject([
+      {
+        role: "model",
+        parts: [{ functionCall: { id: "multiverse_call_internal", name: "lookup" } }],
+      },
+      {
+        role: "user",
+        parts: [{ functionResponse: { id: "multiverse_call_internal", name: "lookup" } }],
+      },
+    ]);
   });
 
   it("builds direct Gemini payloads without negative fallback thinking budgets", () => {

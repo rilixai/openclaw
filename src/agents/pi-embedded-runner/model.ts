@@ -28,6 +28,7 @@ import {
   resolveProviderRequestConfig,
   sanitizeConfiguredModelProviderRequest,
 } from "../provider-request-config.js";
+import { rejectVertexProvider } from "../vertex-provider-guard.js";
 import {
   buildInlineProviderModels,
   type InlineProviderConfig,
@@ -374,6 +375,7 @@ function resolveExplicitModelWithRegistry(params: {
   runtimeHooks?: ProviderRuntimeHooks;
 }): { kind: "resolved"; model: Model<Api> } | { kind: "suppressed" } | undefined {
   const { provider, modelId, modelRegistry, cfg, agentDir, runtimeHooks } = params;
+  rejectVertexProvider(provider);
   const providerConfig = resolveConfiguredProviderConfig(cfg, provider);
   if (
     shouldSuppressBuiltInModel({

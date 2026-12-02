@@ -1,0 +1,18 @@
+# Beaker configuration for OpenClaw on MultiVerse v1.1.0 (Option 1: native Node gateway).
+# Safe to commit; never place secret values in this file.
+default_integration: openclaw-multiverse
+config_defaults:
+  extra:
+    agent_model: openai:gpt-6-luna
+    user_simulator_model: openai:gpt-6-luna
+    verifier_votes: 1
+integrations:
+  openclaw-multiverse:
+    entrypoint: beaker_integration:integration
+    package_import_root: .beaker
+    source_dir: .
+    scorer_model: openai:gpt-6-luna
+    required_env: []
+    environment_base: debian_slim:3.12
+    apt_install:
+      - curl

@@ -1,0 +1,132 @@
+diff --git a/dist/core/agent-session.js b/dist/core/agent-session.js
+--- a/dist/core/agent-session.js
++++ b/dist/core/agent-session.js
+@@ -1961,7 +1961,7 @@
+             this._resolveRetry(); // Resolve so waitForRetry() completes
+             return false;
+         }
+-        const delayMs = settings.baseDelayMs * 2 ** (this._retryAttempt - 1);
++        const delayMs = Math.min(settings.maxBackoffMs ?? Infinity, settings.baseDelayMs * 2 ** (this._retryAttempt - 1));
+         this._emit({
+             type: "auto_retry_start",
+             attempt: this._retryAttempt,
+diff --git a/dist/core/settings-manager.d.ts b/dist/core/settings-manager.d.ts
+--- a/dist/core/settings-manager.d.ts
++++ b/dist/core/settings-manager.d.ts
+@@ -13,6 +13,8 @@
+     maxRetries?: number;
+     baseDelayMs?: number;
+     maxDelayMs?: number;
++    /** Optional native retry sleep cap, separate from the provider Retry-After ceiling. */
++    maxBackoffMs?: number;
+ }
+ export interface TerminalSettings {
+     showImages?: boolean;
+@@ -182,6 +184,7 @@
+         maxRetries: number;
+         baseDelayMs: number;
+         maxDelayMs: number;
++        maxBackoffMs: number | undefined;
+     };
+     getHideThinkingBlock(): boolean;
+     setHideThinkingBlock(hide: boolean): void;
+diff --git a/dist/core/settings-manager.js b/dist/core/settings-manager.js
+--- a/dist/core/settings-manager.js
++++ b/dist/core/settings-manager.js
+@@ -467,6 +467,7 @@
+             maxRetries: this.settings.retry?.maxRetries ?? 3,
+             baseDelayMs: this.settings.retry?.baseDelayMs ?? 2000,
+             maxDelayMs: this.settings.retry?.maxDelayMs ?? 60000,
++            maxBackoffMs: this.settings.retry?.maxBackoffMs,
+         };
+     }
+     getHideThinkingBlock() {
+diff --git a/dist/core/compaction/compaction.js b/dist/core/compaction/compaction.js
+index 9b6848122e93dc2ee2ac4d7ca30a8fefadead4b0..300706c8859571f4b877484aab5dfadc10036899 100644
+--- a/dist/core/compaction/compaction.js
++++ b/dist/core/compaction/compaction.js
+@@ -8,6 +8,61 @@ import { completeSimple } from "@mariozechner/pi-ai";
+ import { convertToLlm, createBranchSummaryMessage, createCompactionSummaryMessage, createCustomMessage, } from "../messages.js";
+ import { buildSessionContext } from "../session-manager.js";
+ import { computeFileLists, createFileOps, extractFileOpsFromMessage, formatFileOperations, SUMMARIZATION_SYSTEM_PROMPT, serializeConversation, } from "./utils.js";
++const MULTIVERSE_COMPACTION_MODEL_CALL_HOOK = Symbol.for("io.multiverse.openclaw.compaction-model-call");
++function recordCompactionModelCall() {
++    const hook = globalThis[MULTIVERSE_COMPACTION_MODEL_CALL_HOOK];
++    if (typeof hook === "function")
++        hook();
++}
++// MultiVerse: a summary is a request to the selected model and follows its
++// registration like a turn does. The launcher writes the configured facts into
++// the generated policy (MULTIVERSE_MODEL_POLICY): `thinkingLevel` (the
++// configured level; there is no default -- a reasoning model without one is
++// refused) and `requestTemperature` (only when the model accepts sampling).
++// OpenClaw's request policy (exact declared effort, sampling suppression,
++// no sampling alongside Anthropic thinking) is applied to the final payload
++// through its global hook, because this call bypasses every stream wrapper.
++// This bundle is vendored compiled JS and cannot import the plugin SDK.
++const MULTIVERSE_REQUEST_POLICY_HOOK = Symbol.for("io.multiverse.openclaw.request-policy");
++function multiversePolicyEntry(model) {
++    let policy;
++    try {
++        policy = JSON.parse(process.env.MULTIVERSE_MODEL_POLICY || "{}");
++    }
++    catch (_mvError) {
++        policy = {};
++    }
++    return policy && policy.models
++        ? policy.models[String(model.id || "").toLowerCase().split("/").pop()]
++        : undefined;
++}
++function compactionCompletionOptions(model, maxTokens, signal, apiKey, headers) {
++    const options = { maxTokens, signal, apiKey, headers };
++    const entry = multiversePolicyEntry(model);
++    const level = entry && typeof entry.thinkingLevel === "string" ? entry.thinkingLevel : undefined;
++    if (model.reasoning) {
++        if (level === undefined) {
++            throw new Error(`MultiVerse: no configured thinking level for ${model.provider}/${model.id}; summaries never assume one`);
++        }
++        if (level !== "off") {
++            // pi's ThinkingLevel has no "max"; the request policy restores it.
++            options.reasoning = level === "max" ? "xhigh" : level;
++        }
++    }
++    if (entry && typeof entry.requestTemperature === "number") {
++        options.temperature = entry.requestTemperature;
++    }
++    const applyPolicy = globalThis[MULTIVERSE_REQUEST_POLICY_HOOK];
++    if (typeof applyPolicy === "function") {
++        options.onPayload = (payload) => {
++            if (payload && typeof payload === "object") {
++                applyPolicy(payload, { provider: model.provider, modelId: model.id, thinkingLevel: level });
++            }
++            return undefined;
++        };
++    }
++    return options;
++}
+ /**
+  * Extract file operations from messages and previous compaction entries.
+  */
+@@ -453,9 +508,8 @@ export async function generateSummary(currentMessages, model, reserveTokens, api
+             timestamp: Date.now(),
+         },
+     ];
+-    const completionOptions = model.reasoning
+-        ? { maxTokens, signal, apiKey, headers, reasoning: "high" }
+-        : { maxTokens, signal, apiKey, headers };
++    const completionOptions = compactionCompletionOptions(model, maxTokens, signal, apiKey, headers);
++    recordCompactionModelCall();
+     const response = await completeSimple(model, { systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages }, completionOptions);
+     if (response.stopReason === "error") {
+         throw new Error(`Summarization failed: ${response.errorMessage || "Unknown error"}`);
+@@ -601,7 +655,9 @@ async function generateTurnPrefixSummary(messages, model, reserveTokens, apiKey,
+             timestamp: Date.now(),
+         },
+     ];
+-    const response = await completeSimple(model, { systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages }, { maxTokens, signal, apiKey, headers });
++    const completionOptions = compactionCompletionOptions(model, maxTokens, signal, apiKey, headers);
++    recordCompactionModelCall();
++    const response = await completeSimple(model, { systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages }, completionOptions);
+     if (response.stopReason === "error") {
+         throw new Error(`Turn prefix summarization failed: ${response.errorMessage || "Unknown error"}`);
+     }

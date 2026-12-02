@@ -1,6 +1,7 @@
 import type { ProviderRuntimeModel } from "openclaw/plugin-sdk/plugin-entry";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createProviderDynamicModelContext as createContext } from "../test-support/provider-model-test-helpers.js";
+import { multiverseModelPolicyEntries } from "./multiverse-model-policy.js";
 import { isModernGoogleModel, resolveGoogleGeminiForwardCompatModel } from "./provider-models.js";
 
 function createTemplateModel(
@@ -27,6 +28,85 @@ function createTemplateModel(
 }
 
 describe("resolveGoogleGeminiForwardCompatModel", () => {
+  // Driven by the generated MultiVerse policy, so registering a model extends
+  // this attestation instead of requiring a new case. No id is written here.
+  const forwardCompat = multiverseModelPolicyEntries().filter(
+    ([, policy]) => policy.provider === "google" && policy.gatewayTemplate,
+  );
+  it("has at least one policy-described forward-compat model", () => {
+    expect(forwardCompat.length).toBeGreaterThan(0);
+  });
+  it.each(forwardCompat)("resolves %s with its declared contract", (modelId, policy) => {
+    const model = resolveGoogleGeminiForwardCompatModel({
+      providerId: "google",
+      ctx: createContext({
+        provider: "google",
+        modelId,
+        models: [createTemplateModel("google", "gemini-3-flash-preview")],
+      }),
+    });
+    expect(model).toMatchObject({
+      id: modelId,
+      provider: "google",
+      api: "google-generative-ai",
+      ...(policy.reasoning === undefined ? {} : { reasoning: policy.reasoning }),
+      ...(policy.contextWindow === undefined ? {} : { contextWindow: policy.contextWindow }),
+      ...(policy.maxTokens === undefined ? {} : { maxTokens: policy.maxTokens }),
+      ...(policy.cost === undefined ? {} : { cost: policy.cost }),
+    });
+  });
+
+  it("applies every declared provider contract field", async () => {
+    vi.stubEnv(
+      "MULTIVERSE_MODEL_POLICY",
+      JSON.stringify({
+        version: 1,
+        models: {
+          "gemini-contract-test": {
+            provider: "google",
+            gatewayTemplate: "flash",
+            api: "google-generative-ai",
+            baseUrl: "https://gemini.example.test/v1",
+            input: ["text"],
+            contextTokens: 91_000,
+            contextWindow: 92_000,
+            maxTokens: 7_000,
+            reasoning: false,
+            cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 },
+          },
+        },
+      }),
+    );
+    vi.resetModules();
+    try {
+      const { resolveGoogleGeminiForwardCompatModel } = await import(
+        "./provider-models.js"
+      );
+      const model = resolveGoogleGeminiForwardCompatModel({
+        providerId: "google",
+        ctx: createContext({
+          provider: "google",
+          modelId: "gemini-contract-test",
+          models: [createTemplateModel("google", "gemini-3-flash-preview")],
+        }),
+      });
+      expect(model).toMatchObject({
+        id: "gemini-contract-test",
+        api: "google-generative-ai",
+        baseUrl: "https://gemini.example.test/v1",
+        input: ["text"],
+        contextTokens: 91_000,
+        contextWindow: 92_000,
+        maxTokens: 7_000,
+        reasoning: false,
+        cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 },
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  });
+
   it("resolves stable gemini 2.5 flash-lite from direct google templates for Gemini CLI when available", () => {
     const model = resolveGoogleGeminiForwardCompatModel({
       providerId: "google-gemini-cli",
