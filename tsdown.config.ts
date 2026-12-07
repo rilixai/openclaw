@@ -223,8 +223,12 @@ function buildCoreDistEntries(): Record<string, string> {
     "facade-activation-check.runtime": "src/plugin-sdk/facade-activation-check.runtime.ts",
     extensionAPI: "src/extensionAPI.ts",
     "infra/warning-filter": "src/infra/warning-filter.ts",
-    "telegram/audit": bundledPluginFile("telegram", "src/audit.ts"),
-    "telegram/token": bundledPluginFile("telegram", "src/token.ts"),
+    ...(fs.existsSync(bundledPluginFile("telegram", "src/audit.ts"))
+      ? {
+          "telegram/audit": bundledPluginFile("telegram", "src/audit.ts"),
+          "telegram/token": bundledPluginFile("telegram", "src/token.ts"),
+        }
+      : {}),
     "plugins/build-smoke-entry": "src/plugins/build-smoke-entry.ts",
     "plugins/runtime/index": "src/plugins/runtime/index.ts",
     "llm-slug-generator": "src/hooks/llm-slug-generator.ts",

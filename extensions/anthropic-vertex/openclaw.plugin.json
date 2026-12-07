@@ -1,9 +1,0 @@
-{
-  "id": "anthropic-vertex",
-  "enabledByDefault": false,
-  "configSchema": {
-    "type": "object",
-    "additionalProperties": false,
-    "properties": {}
-  }
-}
