@@ -196,6 +196,9 @@ class OpenClawCandidateSession:
         provider_cfg: dict[str, Any] = {
             "baseUrl": base_url,
             "api": api_transport,
+            # Always allow private/internal proxy IPs so Beaker's transparent provider-routing proxy
+            # (which resolves api.openai.com etc. to private/loopback addresses) is not blocked by SSRF guard.
+            "request": {"allowPrivateNetwork": True},
             "models": [
                 {
                     "id": self.model.model_id,
@@ -213,8 +216,6 @@ class OpenClawCandidateSession:
                 }
             ],
         }
-        if override_base:
-            provider_cfg["request"] = {"allowPrivateNetwork": True}
 
         return {
             "gateway": {
@@ -428,6 +429,16 @@ class OpenClawCandidateSession:
         )
 
         low = response_text.lower()
+        total_turn_tokens = sum(c.input_tokens + c.output_tokens for c in model_calls)
+        if total_turn_tokens == 0 and any(
+            marker in low for marker in ("llm request failed:", "network connection error", "incorrect api key")
+        ):
+            tail = log_tail(self._log_path, max_bytes=1200) if self._log_path else ""
+            if "incorrect api key" in low:
+                raise RuntimeError(f"OpenClaw provider auth error: {response_text[:400]} | gateway_log={tail}")
+            raise RetryableCaseError(
+                f"OpenClaw gateway returned surfaced provider error with 0 tokens: {response_text[:400]} | gateway_log={tail}"
+            )
         term_reason = "completed"
         term_error: str | None = None
         if any(m in low for m in _SCOREABLE_MARKERS) and len(response_text) < 400:
