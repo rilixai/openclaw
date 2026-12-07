@@ -51,7 +51,7 @@ async def run_case(*, case_input: JsonValue, runtime: RolloutRuntime) -> CaseRes
 
 
 integration = Integration(
-    targets=repository(("src", "skills")),
+    targets=repository(("src/agents", "src/gateway/openai-http.ts", "skills")),
     run_setup=MultiVerseSetup,
     run_case=run_case,
     score_case=score_multiverse_case,
