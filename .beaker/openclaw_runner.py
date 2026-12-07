@@ -242,6 +242,8 @@ class OpenClawCandidateSession:
                 "defaults": {
                     "workspace": str(workspace),
                     "model": {"primary": self.model.slash_ref},
+                    "thinkingDefault": "high",
+                    "timeoutSeconds": int(self.turn_timeout_seconds),
                     "contextTokens": caps.context_window,
                     "skills": ["multiverse"],
                     "heartbeat": {"every": "0m"},
