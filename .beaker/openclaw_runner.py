@@ -167,11 +167,61 @@ class OpenClawCandidateSession:
 
     def _build_openclaw_config(self, workspace: Path) -> dict[str, Any]:
         caps = resolve_model_capabilities(self.model, self.multiverse_root)
+        provider_id = self.model.provider
+        default_base_urls = {
+            "openai": "https://api.openai.com/v1",
+            "anthropic": "https://api.anthropic.com",
+            "google": "https://generativelanguage.googleapis.com/v1beta",
+            "openrouter": "https://openrouter.ai/api/v1",
+        }
+        default_apis = {
+            "openai": "openai-responses",
+            "anthropic": "anthropic-messages",
+            "google": "google-generative-ai",
+            "openrouter": "openai-completions",
+        }
+        base_url_env_map = {
+            "openai": ("OPENAI_BASE_URL",),
+            "anthropic": ("ANTHROPIC_BASE_URL",),
+            "google": ("GOOGLE_GEMINI_BASE_URL", "GEMINI_BASE_URL"),
+            "openrouter": ("OPENROUTER_BASE_URL",),
+        }
+        override_base = next(
+            (os.environ.get(k, "").strip() for k in base_url_env_map.get(provider_id, ()) if os.environ.get(k, "").strip()),
+            None,
+        )
+        base_url = (override_base or default_base_urls.get(provider_id, "https://api.openai.com/v1")).rstrip("/")
+        api_transport = default_apis.get(provider_id, "openai-completions")
+
+        provider_cfg: dict[str, Any] = {
+            "baseUrl": base_url,
+            "api": api_transport,
+            "models": [
+                {
+                    "id": self.model.model_id,
+                    "name": self.model.model_id,
+                    "reasoning": True,
+                    "input": ["text", "image"],
+                    "contextWindow": caps.context_window,
+                    "maxTokens": caps.max_output_tokens,
+                    "cost": {
+                        "input": 0,
+                        "output": 0,
+                        "cacheRead": 0,
+                        "cacheWrite": 0,
+                    },
+                }
+            ],
+        }
+        if override_base:
+            provider_cfg["request"] = {"allowPrivateNetwork": True}
+
         return {
             "gateway": {
                 "mode": "local",
                 "bind": "loopback",
                 "port": self.port,
+                "controlUi": {"enabled": False},
                 "auth": {
                     "mode": "token",
                     "token": self._token,
@@ -181,6 +231,11 @@ class OpenClawCandidateSession:
                         "chatCompletions": {"enabled": True},
                     }
                 },
+            },
+            "models": {
+                "providers": {
+                    provider_id: provider_cfg,
+                }
             },
             "agents": {
                 "defaults": {
@@ -337,7 +392,11 @@ class OpenClawCandidateSession:
             )
             if resp.status_code in (429, 502, 503, 504):
                 raise RetryableCaseError(f"OpenClaw gateway transient HTTP {resp.status_code}: {resp.text[:400]}")
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                tail = log_tail(self._log_path, max_bytes=1200) if self._log_path else ""
+                raise RuntimeError(
+                    f"OpenClaw HTTP {resp.status_code}: {resp.text[:600]} | gateway_log={tail}"
+                )
             body = resp.json()
         except httpx.TimeoutException as exc:
             raise RetryableCaseError(f"OpenClaw turn timed out: {exc}") from exc
