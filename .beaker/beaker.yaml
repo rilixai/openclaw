@@ -1,11 +1,11 @@
-# Beaker configuration for OpenClaw on MultiVerse v1.1.0 (Option 1: native Node gateway).
+# Beaker configuration for OpenClaw on MultiVerse v1.1.0 (Option A: restricted local sandbox).
 # Safe to commit; never place secret values in this file.
 default_integration: openclaw-multiverse
 config_defaults:
   max_concurrency: 5
   extra:
     agent_model: openai:gpt-6-luna
-    user_simulator_model: openai:gpt-6-luna
+    user_simulator_model: google:gemini-3.6-flash
     verifier_votes: 1
 integrations:
   openclaw-multiverse:
@@ -13,8 +13,10 @@ integrations:
     entrypoint: beaker_integration:integration
     package_import_root: .beaker
     source_dir: .
-    scorer_model: openai:gpt-6-luna
+    scorer_model: google:gemini-3.1-pro-preview
     required_env: []
     environment_base: debian_slim:3.12
     apt_install:
       - curl
+      - jq
+      - gawk

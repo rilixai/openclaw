@@ -59,6 +59,11 @@ import {
   truncateMiddle,
 } from "./bash-tools.shared.js";
 import {
+  buildRestrictedExecEnv,
+  isRestrictedLocalExecEnabled,
+  validateRestrictedExecCommand,
+} from "../infra/multiverse-exec-sandbox.js";
+import {
   EXEC_FORCE_SANDBOX_TIMEOUT_CAP_SEC,
   acquireForcedSandboxLease,
   capExecTimeoutForForcedSandbox,
@@ -968,7 +973,7 @@ async function validateScriptFileForShellBleed(params: {
       // Fail closed when interpreter-driven script execution is ambiguous; otherwise
       // attackers can route script content through forms our fast parser cannot validate.
       throw new Error(
-        isExecSandboxForced()
+        isExecSandboxForced() || isRestrictedLocalExecEnabled()
           ? "exec preflight: complex interpreter invocation detected; refusing to run without script preflight validation."
           : "exec preflight: complex interpreter invocation detected; refusing to run without script preflight validation. " +
               "Use a direct `python <file>.py` or `node <file>.js` command.",
@@ -1022,7 +1027,7 @@ async function validateScriptFileForShellBleed(params: {
       const before = content.slice(0, idx);
       const line = before.split("\n").length;
       const token = first[0];
-      const forcedSandbox = isExecSandboxForced();
+      const forcedSandbox = isExecSandboxForced() || isRestrictedLocalExecEnabled();
       throw new Error(
         [
           `exec preflight: detected likely shell variable injection (${token}) in ${forcedSandbox ? "script" : `${target.kind} script`}: ${path.basename(
@@ -1046,7 +1051,7 @@ async function validateScriptFileForShellBleed(params: {
         .find((l) => l.length > 0);
       if (firstNonEmpty && /^NODE\b/.test(firstNonEmpty)) {
         throw new Error(
-          isExecSandboxForced()
+          isExecSandboxForced() || isRestrictedLocalExecEnabled()
             ? "exec preflight: script starts with shell syntax; refusing to run invalid script content."
             : `exec preflight: JS file starts with shell syntax (${firstNonEmpty}). ` +
                 `This looks like a shell command, not JavaScript.`,
@@ -1573,6 +1578,10 @@ export function createExecTool(
         workdir = resolveWorkdir(rawWorkdir, warnings);
       }
       rejectExecApprovalShellCommand(params.command);
+      const restrictedLocalExec = isRestrictedLocalExecEnabled();
+      if (restrictedLocalExec) {
+        validateRestrictedExecCommand(params.command, workdir);
+      }
 
       const inheritedBaseEnv = coerceEnv(process.env);
       const hostEnvResult =
@@ -1618,8 +1627,9 @@ export function createExecTool(
         throw new Error(`Security Violation: ${suffix}.`);
       }
 
-      const env =
-        sandbox && host === "sandbox"
+      const env = restrictedLocalExec
+        ? buildRestrictedExecEnv(process.env, params.env)
+        : sandbox && host === "sandbox"
           ? buildSandboxEnv({
               defaultPath: DEFAULT_PATH,
               paramsEnv: params.env,
@@ -1628,7 +1638,7 @@ export function createExecTool(
             })
           : (hostEnvResult?.env ?? inheritedBaseEnv);
 
-      if (!sandbox && host === "gateway" && !params.env?.PATH) {
+      if (!restrictedLocalExec && !sandbox && host === "gateway" && !params.env?.PATH) {
         const shellPath = getShellPathFromLoginShell({
           env: process.env,
           timeoutMs: resolveShellEnvFallbackTimeoutMs(process.env),
@@ -1638,7 +1648,9 @@ export function createExecTool(
 
       // `tools.exec.pathPrepend` is only meaningful when exec runs locally (gateway) or in the sandbox.
       // Node hosts intentionally ignore request-scoped PATH overrides, so don't pretend this applies.
-      if (host === "node" && defaultPathPrepend.length > 0) {
+      if (restrictedLocalExec) {
+        // Keep the MultiVerse restricted PATH untouched.
+      } else if (host === "node" && defaultPathPrepend.length > 0) {
         warnings.push(
           "Warning: tools.exec.pathPrepend is ignored for host=node. Configure PATH on the node host/service instead.",
         );

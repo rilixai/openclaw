@@ -1,6 +1,12 @@
 import crypto from "node:crypto";
 import { getShellConfig } from "../../agents/shell-utils.js";
 import { normalizeOptionalString } from "../../shared/string-coerce.js";
+import {
+  buildRestrictedExecEnv,
+  extractShellCommandFromArgv,
+  isRestrictedLocalExecEnabled,
+  validateRestrictedExecCommand,
+} from "../../infra/multiverse-exec-sandbox.js";
 import { createChildAdapter } from "./adapters/child.js";
 import { createPtyAdapter } from "./adapters/pty.js";
 import { createRunRegistry } from "./registry.js";
@@ -136,6 +142,18 @@ export function createProcessSupervisor(): ProcessSupervisor {
       if (input.mode === "child" && input.argv.length === 0) {
         throw new Error("spawn argv cannot be empty");
       }
+      const restrictedExec =
+        isRestrictedLocalExecEnabled() &&
+        (input.backendId === "exec-host" || input.env?.OPENCLAW_SHELL === "exec");
+      let effectiveEnv = input.env;
+      if (restrictedExec) {
+        const shellCmd =
+          input.mode === "pty" ? input.ptyCommand : extractShellCommandFromArgv(input.argv);
+        if (shellCmd) {
+          validateRestrictedExecCommand(shellCmd, input.cwd);
+        }
+        effectiveEnv = buildRestrictedExecEnv(process.env);
+      }
       const adapter =
         input.mode === "pty"
           ? await (async () => {
@@ -148,13 +166,13 @@ export function createProcessSupervisor(): ProcessSupervisor {
                 shell,
                 args: [...shellArgs, ptyCommand],
                 cwd: input.cwd,
-                env: input.env,
+                env: effectiveEnv,
               });
             })()
           : await createChildAdapter({
               argv: input.argv,
               cwd: input.cwd,
-              env: input.env,
+              env: effectiveEnv,
               windowsVerbatimArguments: input.windowsVerbatimArguments,
               input: input.input,
               stdinMode: input.stdinMode,
